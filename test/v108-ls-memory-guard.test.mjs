@@ -11,6 +11,7 @@ import * as arch from '../sidecars/daemon/conversation-archive.mjs';
 import {
   ALLOWED_GOMEMLIMIT_PRESETS,
   isValidGoMemLimitValue,
+  parseWindowsRegQueryValue,
   getGoMemLimitStatus,
   setGoMemLimit,
   clearGoMemLimit,
@@ -1009,32 +1010,107 @@ test('Defense 3: optional Go native GOMEMLIMIT enforces strict preset allowlist,
     assert.equal(res.code, 'INVALID_GOMEMLIMIT');
   }
 
-  // 1) Windows: passes value exclusively via AG_PRISM_GOMEMLIMIT_VAL env var (zero command interpolation)
+  // 1) Windows: uses native reg.exe array args exclusively (zero PowerShell / zero shell interpolation)
+  assert.equal(
+    parseWindowsRegQueryValue('\r\nHKEY_CURRENT_USER\\Environment\r\n    GOMEMLIMIT    REG_SZ    3GiB\r\n'),
+    '3GiB'
+  );
+  assert.equal(
+    parseWindowsRegQueryValue('    GOMEMLIMIT    REG_EXPAND_SZ    2500MiB  \r\n'),
+    '2500MiB'
+  );
+  assert.equal(parseWindowsRegQueryValue('ERROR: The system was unable to find the specified registry key or value.'), '');
+
   let winUserVal = '';
   const winCalls = [];
   const winExec = async (bin, args, opts) => {
-    winCalls.push({ bin, args, envVal: opts?.env?.AG_PRISM_GOMEMLIMIT_VAL });
-    if (opts?.env?.AG_PRISM_GOMEMLIMIT_VAL) {
-      winUserVal = opts.env.AG_PRISM_GOMEMLIMIT_VAL;
-      return '';
+    winCalls.push({ bin, args, opts });
+    assert.equal(bin, 'reg.exe', 'Windows GOMEMLIMIT must invoke reg.exe exclusively');
+    assert.equal(opts?.windowsHide, true);
+    if (args[0] === 'add') {
+      assert.deepEqual(args.slice(0, 6), ['add', 'HKCU\\Environment', '/v', 'GOMEMLIMIT', '/t', 'REG_SZ']);
+      assert.equal(args[6], '/d');
+      assert.equal(args[8], '/f');
+      winUserVal = args[7];
+      return 'The operation completed successfully.\r\n';
     }
-    const decoded = Buffer.from(args[args.length - 1], 'base64').toString('utf16le');
-    if (decoded.includes('SetEnvironmentVariable("GOMEMLIMIT", $null')) {
+    if (args[0] === 'delete') {
+      assert.deepEqual(args, ['delete', 'HKCU\\Environment', '/v', 'GOMEMLIMIT', '/f']);
+      if (!winUserVal) {
+        const err = new Error('ERROR: The system was unable to find the specified registry key or value.');
+        err.code = 1;
+        throw err;
+      }
       winUserVal = '';
-      return '';
+      return 'The operation completed successfully.\r\n';
     }
-    return winUserVal;
+    if (args[0] === 'query') {
+      assert.deepEqual(args, ['query', 'HKCU\\Environment', '/v', 'GOMEMLIMIT']);
+      if (!winUserVal) {
+        const err = new Error('ERROR: The system was unable to find the specified registry key or value.');
+        err.code = 1;
+        throw err;
+      }
+      return `\r\nHKEY_CURRENT_USER\\Environment\r\n    GOMEMLIMIT    REG_SZ    ${winUserVal}\r\n`;
+    }
+    throw new Error(`Unexpected reg.exe args: ${JSON.stringify(args)}`);
   };
   const winSet = await setGoMemLimit('2GiB', { platform: 'win32', execAsync: winExec, env: {} });
   assert.equal(winSet.ok, true);
   assert.equal(winSet.currentValue, '2GiB');
+  assert.equal(winSet.source, 'win-user-env');
   assert.equal(winSet.restartRequired, true);
-  assert.equal(winCalls[0].envVal, '2GiB');
+  assert.deepEqual(winCalls[0].args, ['add', 'HKCU\\Environment', '/v', 'GOMEMLIMIT', '/t', 'REG_SZ', '/d', '2GiB', '/f']);
 
   const winClear = await clearGoMemLimit({ platform: 'win32', execAsync: winExec, env: { GOMEMLIMIT: '2GiB' } });
   assert.equal(winClear.ok, true);
   assert.equal(winClear.configured, false);
+  assert.equal(winClear.currentValue, '');
   assert.equal(winClear.cleared, true);
+  assert.equal(winClear.restartRequired, true);
+
+  // Idempotent clear when GOMEMLIMIT is already absent in HKCU\Environment
+  const winClearAgain = await clearGoMemLimit({ platform: 'win32', execAsync: winExec, env: {} });
+  assert.equal(winClearAgain.ok, true);
+  assert.equal(winClearAgain.configured, false);
+  assert.equal(winClearAgain.cleared, true);
+
+  // Genuine access denied error on reg.exe delete MUST NOT be masked as success
+  const winDenied = await clearGoMemLimit({
+    platform: 'win32',
+    execAsync: async () => {
+      const err = new Error('ERROR: Access is denied.');
+      err.code = 1;
+      throw err;
+    },
+    env: {},
+  });
+  assert.equal(winDenied.ok, false);
+  assert.equal(winDenied.code, 'CLEAR_FAILED');
+
+  // Static AV/host-redline hygiene check on gomemlimit-service.mjs and conversation-archive.mjs
+  const forbiddenPatterns = [
+    /-EncodedCommand/i,
+    /-WindowStyle\s+Hidden/i,
+    /\bWin32_Process\b/i,
+    /\bInvoke-CimMethod\b/i,
+    /\bGet-CimInstance\b/i,
+    /\bwmic\b/i,
+    /\bpowershell(?:\.exe)?\b/i,
+    /\btaskkill\b/i,
+    /\bStop-Process\b/i,
+    /\bSIGKILL\b/i,
+    /\bTerminateProcess\b/i,
+    /\bOpenProcess\b/i,
+    /app\.asar/i,
+    /(?:fetchTimer|timer)\.unref\s*\(/i,
+  ];
+  for (const rel of ['sidecars/daemon/gomemlimit-service.mjs', 'sidecars/daemon/conversation-archive.mjs']) {
+    const src = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    for (const re of forbiddenPatterns) {
+      assert.equal(re.test(src), false, `${rel} must contain 0 matches for ${re}`);
+    }
+  }
 
   // 2) Linux: isolated ~/.config/environment.d/90-obsidian-prism-gomemlimit.conf
   const tmpDir = mkTmp('prism-gomem-');
@@ -1084,8 +1160,8 @@ test('Settings panel 8-locale Memory/DB Guard + GOMEMLIMIT controls and engineer
   ];
   for (const k of newKeys) {
     const row = i18nLocales.UI_TABLE[k];
-    assert.ok(Array.isArray(row) && row.length === 8, `Missing 8-locale row for ${k}`);
-    for (const idx of [2, 5, 6, 7]) {
+    assert.ok(Array.isArray(row) && row.length === 9, `Missing 9-locale row for ${k}`);
+    for (const idx of [2, 5, 6, 7, 8]) {
       assert.equal(CJK_RE.test(row[idx]), false, `CJK leak in ${k}[${idx}]: ${row[idx]}`);
     }
   }
@@ -1784,10 +1860,20 @@ test('Follow-up 1: language="auto" resolves live target page data-ag-cs-lang (an
 });
 
 test('Follow-up 2: main.mjs statically imports conversation-archive.mjs, stop() synchronously flushes index & spawns detached archiver, and Win/macOS Watchers enforce autoArchiveOnExit fallback contracts', async () => {
-  // 1) Static import contract (zero dynamic await import('./conversation-archive.mjs') race)
+  // 1) Static import contract (zero dynamic await import('./conversation-archive.mjs') race across daemon entry & modules)
+  const loopSrc = fs.readFileSync(path.join(ROOT, 'src/daemon/daemon-loop.mjs'), 'utf8');
   const mainSrc = fs.readFileSync(path.join(ROOT, 'sidecars/daemon/main.mjs'), 'utf8');
-  assert.match(mainSrc, /^import \* as conversationArchive from '\.\/conversation-archive\.mjs';/m, 'main.mjs must statically import conversation-archive.mjs at top level');
-  assert.equal(/await\s+import\([^)]*conversation-archive\.mjs/.test(mainSrc), false, 'main.mjs must have 0 dynamic await import() calls to conversation-archive.mjs');
+  const storageActionsSrc = fs.readFileSync(path.join(ROOT, 'src/daemon/storage-guard-actions.mjs'), 'utf8');
+  const storageCoordSrc = fs.readFileSync(path.join(ROOT, 'src/daemon/storage-guard-coordinator.mjs'), 'utf8');
+  assert.match(loopSrc, /^import \* as conversationArchive from '\.\.\/\.\.\/sidecars\/daemon\/conversation-archive\.mjs';/m, 'daemon-loop.mjs must statically import conversation-archive.mjs at top level');
+  for (const [label, src] of [
+    ['sidecars/daemon/main.mjs', mainSrc],
+    ['src/daemon/daemon-loop.mjs', loopSrc],
+    ['src/daemon/storage-guard-actions.mjs', storageActionsSrc],
+    ['src/daemon/storage-guard-coordinator.mjs', storageCoordSrc],
+  ]) {
+    assert.equal(/await\s+import\([^)]*conversation-archive\.mjs/.test(src), false, `${label} must have 0 dynamic await import() calls to conversation-archive.mjs`);
+  }
 
   // 2) Synchronous stop() flush & detached archive spawn BEFORE any microtask/await completes
   const tmpRoot = mkTmp('prism-sync-stop-');
@@ -2316,7 +2402,9 @@ test('Adversarial follow-up fixes: langProbe auto/html[lang] precedence, collaps
             `/out:${watcherDll}`,
             path.join(ROOT, 'installer/common/MiniJson.cs'),
             path.join(ROOT, 'installer/common/CdpClient.cs'),
+            path.join(ROOT, 'installer/common/RuntimeChannels.cs'),
             path.join(ROOT, 'installer/watcher/Program.cs'),
+            path.join(ROOT, 'installer/watcher/FilePicker.cs'),
           ],
           { windowsHide: true, stdio: 'pipe' }
         );
@@ -2383,9 +2471,29 @@ test('Adversarial follow-up fixes: langProbe auto/html[lang] precedence, collaps
         arch.writeActiveArchiveTask(fakeArchive, { action: 'auto-exit-archive', pid: process.pid });
         assert.equal(runHasLock(), 'TRUE', 'C# Watcher must yield while detached archive task PID is alive');
 
-        // Active detached auto-exit-archive with DEAD pid (killed with host Job Object) -> FALSE (Watcher takes over!)
+        // Active detached auto-exit-archive with DEAD pid (killed with host Job Object) -> FALSE (Watcher takes over and cleans stale lock!)
         arch.writeActiveArchiveTask(fakeArchive, { action: 'auto-exit-archive', pid: 99999999 });
         assert.equal(runHasLock(), 'FALSE', 'C# Watcher must take over fallback if detached auto-exit-archive PID died');
+        assert.equal(fs.existsSync(path.join(fakeArchive, '.archive-task-active.json')), false, 'C# Watcher must unlink dead .archive-task-active.json');
+
+        // Active task with Windows PID reused by unrelated process (e.g. svchost/explorer/NVIDIA Overlay) -> FALSE and auto-cleaned!
+        const taskCsv = execFileSync('tasklist.exe', ['/NH', '/FO', 'CSV'], { encoding: 'utf8', windowsHide: true });
+        let nonWorkerPid = 0;
+        for (const line of taskCsv.split(/\r?\n/)) {
+          const m = /^\s*"([^"]+)"\s*,\s*"(\d+)",/.exec(line.trim());
+          if (!m) continue;
+          const img = m[1].toLowerCase();
+          const p = Number(m[2]);
+          if (p > 4 && !/^(?:node|nodejs|antigravity|agy)(?:\.exe)?$/i.test(img)) {
+            nonWorkerPid = p;
+            break;
+          }
+        }
+        if (nonWorkerPid > 0) {
+          arch.writeActiveArchiveTask(fakeArchive, { action: 'auto-exit-archive', pid: nonWorkerPid });
+          assert.equal(runHasLock(), 'FALSE', 'C# Watcher must reject reused PID belonging to unrelated Windows process');
+          assert.equal(fs.existsSync(path.join(fakeArchive, '.archive-task-active.json')), false, 'C# Watcher must clean up reused-PID .archive-task-active.json');
+        }
 
         // Active restore-and-restart within 30s -> TRUE (conservative protection even during handoff)
         arch.writeActiveArchiveTask(fakeArchive, { action: 'restore-and-restart', pid: 99999999 });
@@ -2417,6 +2525,848 @@ test('Adversarial follow-up fixes: langProbe auto/html[lang] precedence, collaps
 
     await daemon.stop(false, { skipAutoArchive: true });
   } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('PR #66 Track 3: isIsolatedExternalAgyCommandLine (tilde expansion, --gemini-dir, --app-data-dir, acp boundaries), POSIX ps -ww, and zero-PS Windows queryCommandLines', () => {
+  const defaultGem = 'C:\\Users\\Alice\\.gemini';
+  const t3Cmd =
+    'C:\\Users\\Alice\\.t3\\tools\\antigravity-acp\\win32-x64\\versions\\6b80\\agy.exe acp --gemini-dir C:\\Users\\Alice\\.t3\\userdata\\providers\\antigravity\\ac0a3dfd --app-data-dir antigravity-acp';
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine(t3Cmd, { platform: 'win32', defaultGeminiDir: defaultGem }),
+    true,
+    'T3 Code ACP agy.exe with isolated --gemini-dir and --app-data-dir must be exempted'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('"C:\\Program Files\\T3 Code\\agy.exe" acp --app-data-dir antigravity-acp', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    true,
+    'Quoted agy.exe path with acp subcommand and isolated --app-data-dir must be exempted'
+  );
+
+  // 3 strict acp isolation boundaries + non-acp / language_server rejections
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('C:\\Program Files\\agy\\agy.exe chat', { platform: 'win32', defaultGeminiDir: defaultGem }),
+    false,
+    'Standard agy CLI using default ~/.gemini/antigravity must block archiving'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy.exe chat --app-data-dir custom-profile', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    false,
+    'Non-ACP subcommand (agy chat --app-data-dir custom-profile) must NOT be exempted'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy.exe --gemini-dir C:\\isolated --app-data-dir antigravity-acp', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    false,
+    'Missing acp subcommand must NOT be exempted'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('language_server.exe acp --app-data-dir antigravity-acp', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    false,
+    'language_server.exe must NEVER be exempted'
+  );
+
+  // Pre-check --gemini-dir (including ~ expansion) & --app-data-dir full-path normalization
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine(`agy.exe acp --gemini-dir "${defaultGem}" --app-data-dir antigravity-acp`, {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    false,
+    'Explicit default --gemini-dir must fail-closed even when --app-data-dir is custom'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy.exe acp --gemini-dir "C:/Users/Alice/.gemini/antigravity/" --app-data-dir antigravity-acp', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    false,
+    'Explicit ~/.gemini/antigravity in --gemini-dir must fail-closed even with forward slashes'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy.exe acp --gemini-dir "~/.gemini" --app-data-dir antigravity-acp', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    false,
+    'Tilde ~/.gemini in --gemini-dir must expand and fail-closed on Win32'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy acp --gemini-dir ~/.gemini/antigravity --app-data-dir antigravity-acp', {
+      platform: 'linux',
+      defaultGeminiDir: '/home/alice/.gemini',
+    }),
+    false,
+    'Tilde ~/.gemini/antigravity in --gemini-dir must expand and fail-closed on Linux'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy acp --gemini-dir ~/.t3/isolated --app-data-dir antigravity-acp', {
+      platform: 'linux',
+      defaultGeminiDir: '/home/alice/.gemini',
+    }),
+    true,
+    'Tilde ~/.t3/isolated must expand to non-default path and be exempted'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy.exe acp --app-data-dir "C:\\Users\\Alice\\AppData\\Roaming\\Antigravity"', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    false,
+    'Full path --app-data-dir pointing to default AppData\\Roaming\\Antigravity must fail-closed'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy acp --app-data-dir "~/.config/Antigravity"', {
+      platform: 'linux',
+      defaultGeminiDir: '/home/alice/.gemini',
+    }),
+    false,
+    'Tilde ~/.config/Antigravity --app-data-dir must expand and fail-closed on Linux'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy acp --app-data-dir "~/Library/Application Support/Antigravity"', {
+      platform: 'darwin',
+      defaultGeminiDir: '/Users/alice/.gemini',
+    }),
+    false,
+    'Tilde ~/Library/Application Support/Antigravity --app-data-dir must expand and fail-closed on macOS'
+  );
+  assert.equal(
+    arch.isIsolatedExternalAgyCommandLine('agy.exe acp --app-data-dir "C:\\Users\\Alice\\.t3\\custom-appdata"', {
+      platform: 'win32',
+      defaultGeminiDir: defaultGem,
+    }),
+    true,
+    'Full path --app-data-dir pointing to an isolated external directory must be exempted'
+  );
+
+  // Windows: default zero-PS/WMI path stays fail-closed for uninspected agy.exe; injected queryCommandLines unlocks isolated ACP + caches/evicts cleanly
+  const csvOnlyT3Agy = [
+    '"T3 Code (Beta).exe","36012","Console","1","45,764 K"',
+    '"agy.exe","49084","Console","1","12,544 K"',
+    '"agy.exe","56244","Console","1","18,684 K"',
+  ].join('\r\n');
+
+  const execCalls = [];
+  const defaultWinProbe = arch.inspectLanguageServerProcesses({
+    platform: 'win32',
+    selfPid: 99999,
+    defaultGeminiDir: defaultGem,
+    exec: (bin, args) => {
+      execCalls.push({ bin, args });
+      return csvOnlyT3Agy;
+    },
+  });
+  assert.equal(execCalls.length, 1);
+  assert.equal(execCalls[0].bin, 'tasklist.exe');
+  assert.equal(defaultWinProbe.running, true, 'Default zero-PS Windows probe must fail-closed on unverified agy.exe');
+  assert.equal(defaultWinProbe.blockers.length, 2);
+
+  const detailExempt = arch.parseWindowsTasklistCsvDetailed(csvOnlyT3Agy, {
+    selfPid: 99999,
+    defaultGeminiDir: defaultGem,
+    queryCommandLines: () =>
+      new Map([
+        [49084, t3Cmd],
+        [56244, t3Cmd],
+      ]),
+  });
+  assert.equal(detailExempt.running, false, 'Injected queryCommandLines confirming isolated agy.exe acp must allow archiving');
+  assert.equal(detailExempt.ignoredAcp.length, 2);
+
+  const detailMissingCmd = arch.parseWindowsTasklistCsvDetailed(csvOnlyT3Agy, {
+    selfPid: 99999,
+    defaultGeminiDir: defaultGem,
+    queryCommandLines: () => new Map([[49084, t3Cmd]]),
+  });
+  assert.equal(detailMissingCmd.running, true, 'Missing CommandLine for any agy.exe PID must fail-closed');
+  assert.deepEqual(detailMissingCmd.blockers, [{ imageName: 'agy.exe', pid: 56244 }]);
+
+  // Verify PID CommandLine caching & PID-disappearance eviction with injected queryCommandLines (0 PowerShell)
+  let tasklistCalls = 0;
+  let queryCmdCalls = 0;
+  let currentCsv = csvOnlyT3Agy;
+  let currentCmdFor56244 = t3Cmd;
+  const mockExec = (bin) => {
+    assert.equal(bin, 'tasklist.exe', 'Windows probe must NEVER spawn powershell/wmic');
+    tasklistCalls += 1;
+    return currentCsv;
+  };
+  const injectedQuery = (pids) => {
+    queryCmdCalls += 1;
+    const out = new Map();
+    for (const pid of pids) {
+      if (pid === 49084) out.set(49084, t3Cmd);
+      if (pid === 56244) out.set(56244, currentCmdFor56244);
+    }
+    return out;
+  };
+
+  for (let i = 0; i < 50; i++) {
+    const r = arch.inspectLanguageServerProcesses({
+      platform: 'win32',
+      selfPid: 99999,
+      defaultGeminiDir: defaultGem,
+      exec: mockExec,
+      queryCommandLines: injectedQuery,
+    });
+    assert.equal(r.running, false);
+  }
+  assert.equal(tasklistCalls, 50);
+  assert.equal(queryCmdCalls, 1, '50 consecutive polls of unchanged T3 Code agy.exe PIDs must invoke queryCommandLines only ONCE');
+
+  currentCsv = '"Antigravity.exe","12345","Console","1","120,000 K"';
+  assert.equal(
+    arch.inspectLanguageServerProcesses({
+      platform: 'win32',
+      selfPid: 99999,
+      defaultGeminiDir: defaultGem,
+      exec: mockExec,
+      queryCommandLines: injectedQuery,
+    }).running,
+    true
+  );
+  currentCsv = csvOnlyT3Agy;
+  currentCmdFor56244 = 'C:\\Program Files\\agy\\agy.exe chat';
+  const afterReuse = arch.inspectLanguageServerProcesses({
+    platform: 'win32',
+    selfPid: 99999,
+    defaultGeminiDir: defaultGem,
+    exec: mockExec,
+    queryCommandLines: injectedQuery,
+  });
+  assert.equal(queryCmdCalls, 2, 'Reused PID after disappearing from tasklist must evict cache and re-query');
+  assert.equal(afterReuse.running, true);
+  assert.deepEqual(afterReuse.blockers, [{ imageName: 'agy.exe', pid: 56244 }]);
+
+  // POSIX ps -ww -eo pid=,args= feeds isIsolatedExternalAgyCommandLine directly
+  for (const posixPlat of ['linux', 'darwin']) {
+    let seenArgs = null;
+    const psIsolated = arch.inspectLanguageServerProcesses({
+      platform: posixPlat,
+      selfPid: 99999,
+      selfPpid: 99998,
+      defaultGeminiDir: '/home/alice/.gemini',
+      exec: (bin, args) => {
+        assert.equal(bin, 'ps');
+        seenArgs = args;
+        return [
+          '  100 /sbin/launchd',
+          '  200 /home/alice/.t3/tools/agy acp --gemini-dir /home/alice/.t3/isolated --app-data-dir antigravity-acp',
+        ].join('\n');
+      },
+    });
+    assert.deepEqual(seenArgs, ['-ww', '-eo', 'pid=,args='], `${posixPlat} must pass -ww to avoid truncating CLI flags`);
+    assert.equal(psIsolated.running, false);
+  }
+  assert.equal(
+    arch.parsePosixProcessList(
+      '  200 agy acp --gemini-dir ~/.gemini --app-data-dir antigravity-acp',
+      { selfPid: 99999, selfPpid: 99998, platform: 'linux', defaultGeminiDir: '/home/alice/.gemini' }
+    ),
+    true,
+    'POSIX agy acp pointing to ~/.gemini must still block archiving'
+  );
+});
+
+test('PR #66 Track 4: createLoopRunningChecker (500ms throttle + clock-rollback guard), trustedParentDirs, 25-item checkpoints & appendArchiveTrace 512KB line-safe truncation', async () => {
+  // 1) createLoopRunningChecker: 500ms throttle, latch-on-true, and clock-rollback protection
+  let fakeNow = 10_000;
+  let rawCalls = 0;
+  let fakeRunning = false;
+  const markedProbe = () => {
+    rawCalls += 1;
+    return fakeRunning;
+  };
+  markedProbe.__allowLoopThrottle = true;
+  const loopChecker = arch.createLoopRunningChecker(markedProbe, markedProbe, 500, () => fakeNow);
+  for (let step = 0; step < 100; step++) {
+    fakeNow += 20; // 100 * 20ms = 2000ms -> 4 intervals of 500ms
+    assert.equal(loopChecker(), false);
+  }
+  assert.equal(rawCalls, 4, '100 loop iterations over 2000ms must invoke underlying probe only 4 times');
+
+  // Clock rollback protection: if system clock jumps backward (now < lastCheckedAt), lastCheckedAt resets to 0 and probes immediately
+  fakeNow = 2_000;
+  assert.equal(loopChecker(), false);
+  assert.equal(rawCalls, 5, 'Clock rollback (now < lastCheckedAt) must reset lastCheckedAt=0 and probe immediately');
+  fakeNow = 2_100;
+  assert.equal(loopChecker(), false);
+  assert.equal(rawCalls, 5, 'After clock rollback re-syncs lastCheckedAt, 500ms throttle resumes');
+
+  fakeRunning = true;
+  fakeNow = 2_600;
+  assert.equal(loopChecker(), true, 'Must detect host startup at next window');
+  const callsAtLatch = rawCalls;
+  fakeNow += 5000;
+  assert.equal(loopChecker(), true, 'Once latched true, must stay true without re-probing');
+  assert.equal(rawCalls, callsAtLatch);
+
+  // Unmarked synchronous mock probe remains unthrottled
+  let unmarkedCalls = 0;
+  const unmarked = () => { unmarkedCalls += 1; return false; };
+  const unthrottledChecker = arch.createLoopRunningChecker(unmarked, unmarked);
+  for (let i = 0; i < 5; i++) unthrottledChecker();
+  assert.equal(unmarkedCalls, 5, 'Unmarked unit-test checkRunning mock must stay unthrottled');
+
+  // 2) archiveConversations (60 subagents, 25-item checkpoints, trustedParentDirs) + restoreArchiveBatch + appendArchiveTrace 512KB truncation
+  const tmpRoot = mkTmp('prism-track4-');
+  try {
+    const convDir = path.join(tmpRoot, 'conversations');
+    const archiveDir = path.join(tmpRoot, 'archive');
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.mkdirSync(archiveDir, { recursive: true });
+
+    const now = Date.now();
+    const mainId = makeGuid(900);
+    fs.writeFileSync(path.join(convDir, `${mainId}.db`), 'main-db');
+    const summaries = {
+      [mainId]: { status: 'CASCADE_RUN_STATUS_IDLE', lastModifiedTime: new Date(now - 3600_000).toISOString() },
+    };
+    const oldMtime = new Date(now - 5 * 3600_000);
+    for (let i = 1; i <= 60; i++) {
+      const subId = makeGuid(900 + i);
+      for (const ext of ['.db', '.db-wal', '.db-shm']) {
+        const fp = path.join(convDir, `${subId}${ext}`);
+        fs.writeFileSync(fp, `sub-${i}${ext}`);
+        fs.utimesSync(fp, oldMtime, oldMtime);
+      }
+      summaries[subId] = {
+        status: 'CASCADE_RUN_STATUS_IDLE',
+        lastModifiedTime: oldMtime.toISOString(),
+        trajectoryMetadata: { parentConversationId: mainId },
+      };
+    }
+    arch.saveCatalogIndex(archiveDir, summaries);
+
+    let probeCount = 0;
+    const throttledProbe = () => {
+      probeCount += 1;
+      return false;
+    };
+    throttledProbe.__allowLoopThrottle = true;
+
+    const t0 = Date.now();
+    const res = arch.archiveConversations({
+      convDir,
+      archiveDir,
+      mode: 'subagents',
+      subagentMaxAgeHours: 2,
+      now,
+      checkRunning: throttledProbe,
+    });
+    const elapsedMs = Math.max(0, Date.now() - t0);
+    const maxExpectedProbes = 2 + Math.ceil(elapsedMs / 450);
+    assert.equal(res.ok, true);
+    assert.equal(res.movedCount, 60);
+    assert.ok(
+      probeCount <= maxExpectedProbes && probeCount < 60,
+      `Expected <= ${maxExpectedProbes} throttled probes over ${elapsedMs}ms, got ${probeCount}`
+    );
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(res.batchDir, 'manifest.json'), 'utf8'));
+    assert.equal(manifest.status, 'completed');
+    assert.equal(manifest.movedCount, 60);
+    assert.equal(manifest.items.length, 60);
+
+    const restRes = arch.restoreArchiveBatch({
+      convDir,
+      archiveDir,
+      batchName: res.batchName,
+      checkRunning: throttledProbe,
+    });
+    assert.equal(restRes.ok, true);
+    assert.equal(restRes.restoredCount, 60);
+
+    // 3) appendArchiveTrace 512KB truncation: skips partial first line & preserves valid JSONL + 0o600
+    const tracePath = path.join(archiveDir, 'archive-trace.log');
+    const sampleRow = JSON.stringify({ ts: '2026-11-26T00:00:00.000Z', pid: 123, event: 'SEED', pad: 'x'.repeat(180) }) + '\n';
+    const repeatCount = Math.ceil((540 * 1024) / Buffer.byteLength(sampleRow, 'utf8'));
+    // Prepend a partial prefix to guarantee the 256KB slice boundary cuts mid-line
+    fs.writeFileSync(tracePath, 'PARTIAL_PREFIX_' + sampleRow.repeat(repeatCount), { encoding: 'utf8', mode: 0o600 });
+    assert.ok(fs.statSync(tracePath).size > 512 * 1024);
+
+    arch.appendArchiveTrace(archiveDir, 'AFTER_TRUNCATE', { marker: 'ok' });
+    const afterStat = fs.statSync(tracePath);
+    assert.ok(afterStat.size < 512 * 1024, `Trace log must be truncated below 512KB, got ${afterStat.size}`);
+    if (process.platform !== 'win32') {
+      assert.equal(afterStat.mode & 0o777, 0o600, 'Trace log must preserve 0o600 permissions');
+    }
+    const lines = fs.readFileSync(tracePath, 'utf8').trim().split('\n');
+    assert.ok(lines.length > 10, 'Truncated trace log must retain recent JSONL history');
+    for (let idx = 0; idx < lines.length; idx++) {
+      assert.doesNotThrow(() => JSON.parse(lines[idx]), `Line ${idx} after 512KB truncation must be valid JSON (partial first line skipped)`);
+    }
+    assert.equal(JSON.parse(lines[lines.length - 1]).event, 'AFTER_TRUNCATE');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('Wave 5 P0: Watcher handoff (.archive-task-pending.json) escapes Job Object, Watcher suppresses Daemon respawn & claims task, and ownDaemonPid yields via SIGTERM only after language_server exits', async () => {
+  const tmpRoot = mkTmp('prism-w5-archive-handoff-');
+  let dummyWatcherProc = null;
+  try {
+    const convDir = path.join(tmpRoot, 'conversations');
+    const archiveDir = path.join(tmpRoot, 'conversations_archive');
+    const fakePluginDir = path.join(tmpRoot, 'plugin');
+    fs.mkdirSync(convDir, { recursive: true });
+    fs.mkdirSync(archiveDir, { recursive: true });
+    fs.mkdirSync(fakePluginDir, { recursive: true });
+
+    const now = Date.now();
+    const oldTime = new Date(now - 5 * 3600000);
+    const mainId = makeGuid(980);
+    const subId = makeGuid(981);
+    for (const ext of ['.db', '.db-wal', '.db-shm']) {
+      const fp = path.join(convDir, `${subId}${ext}`);
+      fs.writeFileSync(fp, `w5-${ext}`);
+      fs.utimesSync(fp, oldTime, oldTime);
+    }
+    fs.writeFileSync(path.join(convDir, `${mainId}.db`), 'w5-main');
+    arch.saveCatalogIndex(archiveDir, {
+      [mainId]: { summary: 'Main Chat', status: 'CASCADE_RUN_STATUS_1', lastModifiedTime: oldTime.toISOString() },
+      [subId]: { summary: 'Sub Worker', status: 'CASCADE_RUN_STATUS_1', parentConversationId: mainId, lastModifiedTime: oldTime.toISOString() },
+    });
+
+    // 1) writePendingArchiveTask / readPendingArchiveTask / clearPendingArchiveTask atomic round-trip & expectedId guard
+    const written = arch.writePendingArchiveTask(archiveDir, {
+      action: 'archive-and-restart',
+      convDir,
+      archiveDir,
+      hostPid: 7777,
+      ownDaemonPid: 8888,
+      cdpPort: 9222,
+      cdpBrowserWsPath: '/devtools/browser/abc-123',
+      exePath: 'C:\\Antigravity\\Antigravity.exe',
+      gracefulQuit: true,
+      relaunch: true,
+      mode: 'subagents',
+      subagentMaxAgeHours: 2,
+      settleMs: 4000,
+      waitExitTimeoutMs: 45000,
+    });
+    const pendingPath = path.join(archiveDir, '.archive-task-pending.json');
+    assert.equal(written.filePath, pendingPath);
+    const readBack = arch.readPendingArchiveTask(archiveDir);
+    assert.equal(readBack?.schema, 1);
+    assert.equal(readBack?.ownDaemonPid, 8888);
+    assert.equal(readBack?.cdpPort, 9222);
+    assert.equal(readBack?.cdpBrowserWsPath, '/devtools/browser/abc-123');
+    assert.equal(typeof readBack?.requestedAt, 'string');
+    assert.equal(arch.clearPendingArchiveTask(archiveDir, 'wrong-id'), false, 'clearPendingArchiveTask must honor expectedId');
+    assert.equal(arch.clearPendingArchiveTask(archiveDir, readBack.id), true);
+    assert.equal(fs.existsSync(pendingPath), false);
+
+    // 2) Daemon archive-and-restart & restore-archive: watcherAlive=true -> watcher-handoff (NEVER spawns inside host Job Object!)
+    const daemon = new PrismDaemon({
+      rootDir: ROOT,
+      enableStorageGuardTimer: false,
+      enableAutoUpdateTimer: false,
+      silent: true,
+    });
+    daemon.ensureLsClient = async () => ({ call: async () => ({ trajectorySummaries: {} }) });
+
+    let spawnHookCalls = 0;
+    const handoffArchRes = await daemon.executeRepoAction({
+      action: 'archive-and-restart',
+      confirm: true,
+      _testOverrides: {
+        convDir,
+        archiveDir,
+        skipUsageSnapshot: true,
+        watcherAlive: true,
+        cdpPort: 9333,
+        cdpBrowserWsPath: '/devtools/browser/w5-test',
+        checkIdle: async () => ({ idle: true }),
+        detectHost: async () => ({ pid: 7777, exePath: 'C:\\Antigravity\\Antigravity.exe' }),
+        spawnHook: () => { spawnHookCalls += 1; return { spawned: true, method: 'unexpected-spawn' }; },
+      },
+    });
+    assert.equal(handoffArchRes.ok, true);
+    assert.equal(handoffArchRes.scheduled, true);
+    assert.equal(handoffArchRes.method, 'watcher-handoff');
+    assert.equal(spawnHookCalls, 0, 'When Watcher is alive, daemon must NEVER spawn detached task inside host Job Object');
+    const pendingAfterArch = arch.readPendingArchiveTask(archiveDir);
+    assert.equal(pendingAfterArch?.action, 'archive-and-restart');
+    assert.equal(pendingAfterArch?.ownDaemonPid, process.pid);
+    assert.equal(pendingAfterArch?.hostPid, 7777);
+    assert.equal(pendingAfterArch?.cdpPort, 9333);
+    assert.equal(pendingAfterArch?.cdpBrowserWsPath, '/devtools/browser/w5-test');
+    const activeAfterHandoff = JSON.parse(fs.readFileSync(path.join(archiveDir, '.archive-task-active.json'), 'utf8'));
+    assert.equal(activeAfterHandoff.handoff, true);
+    assert.equal(activeAfterHandoff.pid, 0);
+    arch.clearPendingArchiveTask(archiveDir);
+    arch.clearActiveArchiveTask(archiveDir);
+
+    // Real .watch.pid probe (alive child PID -> watcher-handoff; dead PID -> fallback detached-spawn)
+    const fakeWatchPidFile = path.join(tmpRoot, '.watch.pid');
+    const { spawn: spawnChild } = await import('node:child_process');
+    dummyWatcherProc = spawnChild(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+    fs.writeFileSync(fakeWatchPidFile, `${dummyWatcherProc.pid}\n`, 'utf8');
+    const pidAliveRes = await daemon.executeRepoAction({
+      action: 'archive-and-restart',
+      confirm: true,
+      _testOverrides: {
+        convDir,
+        archiveDir,
+        skipUsageSnapshot: true,
+        watcherPidFile: fakeWatchPidFile,
+        checkIdle: async () => ({ idle: true }),
+        detectHost: async () => ({ pid: 7777, exePath: 'C:\\Antigravity\\Antigravity.exe' }),
+      },
+    });
+    assert.equal(pidAliveRes.ok, true);
+    assert.equal(pidAliveRes.method, 'watcher-handoff', 'Live .watch.pid must activate watcher-handoff');
+    arch.clearPendingArchiveTask(archiveDir);
+    arch.clearActiveArchiveTask(archiveDir);
+
+    // watcherAlive=false -> fallback detached-spawn with ownDaemonPid propagated
+    let fallbackArg = null;
+    const fallbackRes = await daemon.executeRepoAction({
+      action: 'archive-and-restart',
+      confirm: true,
+      _testOverrides: {
+        convDir,
+        archiveDir,
+        skipUsageSnapshot: true,
+        watcherAlive: false,
+        checkIdle: async () => ({ idle: true }),
+        detectHost: async () => ({ pid: 7777, exePath: 'C:\\Antigravity\\Antigravity.exe' }),
+        spawnHook: (arg) => { fallbackArg = arg; return { spawned: true, method: 'detached-spawn' }; },
+      },
+    });
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(fallbackRes.method, 'detached-spawn');
+    assert.equal(fallbackArg?.payload?.ownDaemonPid, process.pid, 'Fallback detached-spawn must propagate ownDaemonPid');
+    assert.equal(fs.existsSync(pendingPath), false);
+
+    // Seed an archive batch and verify restore-archive also uses watcher-handoff when watcherAlive=true
+    const seededBatch = arch.archiveConversations({ convDir, archiveDir, mode: 'subagents', subagentMaxAgeHours: 2, now, checkRunning: () => false });
+    assert.equal(seededBatch.ok, true);
+    assert.equal(seededBatch.movedCount, 1);
+
+    let restoreSpawnCalls = 0;
+    const handoffRestoreRes = await daemon.executeRepoAction({
+      action: 'restore-archive',
+      confirm: true,
+      _testOverrides: {
+        convDir,
+        archiveDir,
+        watcherAlive: true,
+        cdpPort: 9444,
+        checkIdle: async () => ({ idle: true }),
+        detectHost: async () => ({ pid: 7777, exePath: 'C:\\Antigravity\\Antigravity.exe' }),
+        spawnHook: () => { restoreSpawnCalls += 1; return { spawned: true, method: 'unexpected' }; },
+      },
+    });
+    assert.equal(handoffRestoreRes.ok, true);
+    assert.equal(handoffRestoreRes.method, 'watcher-handoff');
+    assert.equal(restoreSpawnCalls, 0);
+    const pendingRestore = arch.readPendingArchiveTask(archiveDir);
+    assert.equal(pendingRestore?.action, 'restore-and-restart');
+    assert.equal(pendingRestore?.ownDaemonPid, process.pid);
+    assert.equal(pendingRestore?.batchName, seededBatch.batchName);
+    arch.clearPendingArchiveTask(archiveDir);
+    arch.clearActiveArchiveTask(archiveDir);
+
+    // Restore files back so we can run executeArchiveTaskSequence ownDaemonPid SIGTERM tests
+    const restoredBack = arch.restoreArchiveBatch({ convDir, archiveDir, batchName: seededBatch.batchName, checkRunning: () => false });
+    assert.equal(restoredBack.ok, true);
+
+    // 3) executeArchiveTaskSequence ownDaemonPid graceful SIGTERM yield:
+    //    - NEVER signals while language_server or real host Antigravity is still running
+    //    - Signals SIGTERM once when ONLY ownDaemonPid (or pluginDir/.daemon.pid) remains
+    //    - NEVER signals hostPid even if ownDaemonPid mistakenly equals hostPid
+    const signals1 = [];
+    let pollStep = 0;
+    const states1 = [
+      { running: true, blockers: [{ imageName: 'language_server_windows_x64.exe', pid: 3001 }, { imageName: 'Antigravity.exe', pid: 4001 }] },
+      { running: true, blockers: [{ imageName: 'Antigravity.exe', pid: 7777 }, { imageName: 'Antigravity.exe', pid: 4001 }] },
+      { running: true, blockers: [{ imageName: 'Antigravity.exe', pid: 4001 }] },
+      { running: false, blockers: [] },
+    ];
+    const yieldRes1 = await arch.executeArchiveTaskSequence(
+      {
+        action: 'archive-and-restart',
+        convDir,
+        archiveDir,
+        hostPid: 7777,
+        ownDaemonPid: 4001,
+        gracefulQuit: true,
+        relaunch: true,
+        waitExitTimeoutMs: 5000,
+        pollMs: 50,
+        settleMs: 0,
+        recheckGapMs: 0,
+        relaunchDelayMs: 0,
+      },
+      {
+        sleep: async () => {},
+        requestGracefulQuit: async () => true,
+        inspectProcesses: () => {
+          const idx = Math.min(pollStep, states1.length - 1);
+          const cur = states1[idx];
+          if (idx === 0 || idx === 1 || (idx === 2 && signals1.length > 0)) pollStep += 1;
+          return cur;
+        },
+        killFn: (pid, sig) => {
+          signals1.push({ pid, sig });
+          pollStep = 3; // simulate daemon exiting cleanly after SIGTERM
+        },
+        launchHost: async () => true,
+      }
+    );
+    assert.equal(yieldRes1.ok, true);
+    assert.equal(yieldRes1.movedCount, 1);
+    assert.deepEqual(signals1, [{ pid: 4001, sig: 'SIGTERM' }], 'Must send SIGTERM only once to ownDaemonPid after language_server & real host exit');
+    const traceLines = fs.readFileSync(path.join(archiveDir, 'archive-trace.log'), 'utf8');
+    assert.ok(traceLines.includes('OWN_DAEMON_YIELD_SIGTERM'), 'Trace must record OWN_DAEMON_YIELD_SIGTERM');
+
+    // Restore again and verify pluginDir/.daemon.pid discovery + hostPid protection
+    assert.equal(arch.restoreArchiveBatch({ convDir, archiveDir, batchName: yieldRes1.batchName, checkRunning: () => false }).ok, true);
+    fs.writeFileSync(path.join(fakePluginDir, '.daemon.pid'), JSON.stringify({ pid: 4002, token: 'tok-4002', startedAt: now }), 'utf8');
+    const signals2 = [];
+    let daemon4002Alive = true;
+    const yieldRes2 = await arch.executeArchiveTaskSequence(
+      {
+        action: 'archive-and-restart',
+        convDir,
+        archiveDir,
+        hostPid: 7777,
+        ownDaemonPid: 7777, // intentionally equal to hostPid -> must NEVER kill 7777, only .daemon.pid (4002)
+        pluginDir: fakePluginDir,
+        gracefulQuit: false,
+        relaunch: false,
+        waitExitTimeoutMs: 2000,
+        pollMs: 50,
+        settleMs: 0,
+        recheckGapMs: 0,
+      },
+      {
+        sleep: async () => {},
+        inspectProcesses: () =>
+          daemon4002Alive ? { running: true, blockers: [{ imageName: 'Antigravity.exe', pid: 4002 }] } : { running: false, blockers: [] },
+        killFn: (pid, sig) => {
+          signals2.push({ pid, sig });
+          if (pid === 4002) daemon4002Alive = false;
+        },
+      }
+    );
+    assert.equal(yieldRes2.ok, true);
+    assert.deepEqual(signals2, [{ pid: 4002, sig: 'SIGTERM' }], 'Must yield daemon PID read from pluginDir/.daemon.pid via SIGTERM');
+
+    // 4) Real Windows C# Program.cs compilation (/warnaserror) + reflection verification of HasPendingArchiveTask & ShouldSuppressNativeDaemonRespawn
+    const macWatcherSrc = fs.readFileSync(path.join(ROOT, 'installer/macos/Watcher/main.swift'), 'utf8');
+    for (const needle of [
+      'hasPendingArchiveTask',
+      'shouldSuppressNativeDaemonRespawn',
+      'tryClaimPendingArchiveTask',
+      'runClaimedArchiveTask',
+      '.archive-task-pending.json',
+      '--run-task=',
+    ]) {
+      assert.ok(macWatcherSrc.includes(needle), `macOS Watcher main.swift must include ${needle}`);
+    }
+
+    if (process.platform === 'win32') {
+      const cscPath = path.join(process.env.WINDIR || 'C:\\Windows', 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+      if (fs.existsSync(cscPath)) {
+        const csDir = path.join(tmpRoot, 'cs-w5-watcher');
+        fs.mkdirSync(csDir, { recursive: true });
+        const watcherDll = path.join(csDir, 'WatcherW5.dll');
+        const harnessCs = path.join(csDir, 'HarnessW5.cs');
+        const harnessExe = path.join(csDir, 'HarnessW5.exe');
+        execFileSync(
+          cscPath,
+          [
+            '/nologo',
+            '/warnaserror',
+            '/target:library',
+            '/r:System.dll',
+            '/r:System.Core.dll',
+            '/r:System.Net.Http.dll',
+            '/r:System.Windows.Forms.dll',
+            '/r:System.Drawing.dll',
+            `/out:${watcherDll}`,
+            path.join(ROOT, 'installer/common/MiniJson.cs'),
+            path.join(ROOT, 'installer/common/CdpClient.cs'),
+            path.join(ROOT, 'installer/common/RuntimeChannels.cs'),
+            path.join(ROOT, 'installer/watcher/Program.cs'),
+            path.join(ROOT, 'installer/watcher/FilePicker.cs'),
+          ],
+          { windowsHide: true, stdio: 'pipe' }
+        );
+        fs.writeFileSync(
+          harnessCs,
+          [
+            'using System;',
+            'using System.Reflection;',
+            'using System.Threading;',
+            'public static class HarnessW5 {',
+            '  public static int Main(string[] args) {',
+            '    Assembly asm = Assembly.LoadFrom(args[0]);',
+            '    Type t = asm.GetType("AgyClaudeStyle.Watcher.Program");',
+            '    BindingFlags bf = BindingFlags.NonPublic | BindingFlags.Static;',
+            '    if (args[1] == "has-pending") {',
+            '      Console.WriteLine((bool)t.GetMethod("HasPendingArchiveTask", bf).Invoke(null, null) ? "TRUE" : "FALSE");',
+            '    } else if (args[1] == "suppress") {',
+            '      int inFlight = args.Length > 2 ? int.Parse(args[2]) : 0;',
+            '      t.GetField("_manualArchiveInFlight", bf).SetValue(null, inFlight);',
+            '      Console.WriteLine((bool)t.GetMethod("ShouldSuppressNativeDaemonRespawn", bf).Invoke(null, null) ? "TRUE" : "FALSE");',
+            '    } else if (args[1] == "claim") {',
+            '      t.GetField("_pluginDir", bf).SetValue(null, args[2]);',
+            '      t.GetField("_baseDir", bf).SetValue(null, args[2]);',
+            '      t.GetField("_manualArchiveInFlight", bf).SetValue(null, 0);',
+            '      using (ManualResetEventSlim ev = new ManualResetEventSlim(false)) {',
+            '        t.GetMethod("TryClaimAndStartPendingArchiveTask", bf).Invoke(null, new object[] { ev });',
+            '        DateTime dl = DateTime.UtcNow.AddSeconds(15);',
+            '        while (DateTime.UtcNow < dl) {',
+            '          int cur = (int)t.GetField("_manualArchiveInFlight", bf).GetValue(null);',
+            '          if (cur == 0) break;',
+            '          Thread.Sleep(50);',
+            '        }',
+            '        int finalState = (int)t.GetField("_manualArchiveInFlight", bf).GetValue(null);',
+            '        Console.WriteLine("INFLIGHT=" + finalState);',
+            '      }',
+            '    }',
+            '    return 0;',
+            '  }',
+            '}',
+          ].join('\n'),
+          'utf8'
+        );
+        execFileSync(cscPath, ['/nologo', '/warnaserror', '/target:exe', `/out:${harnessExe}`, harnessCs], {
+          windowsHide: true,
+          stdio: 'pipe',
+        });
+
+        const fakeHome = path.join(csDir, 'home');
+        const fakeArch = path.join(fakeHome, '.gemini', 'antigravity', 'conversations_archive');
+        fs.mkdirSync(fakeArch, { recursive: true });
+        const runProbe = (cmd, extra = []) =>
+          execFileSync(harnessExe, [watcherDll, cmd, ...extra], {
+            encoding: 'utf8',
+            windowsHide: true,
+            env: { ...process.env, USERPROFILE: fakeHome },
+          }).trim();
+
+        // 1) Empty -> FALSE / FALSE
+        assert.equal(runProbe('has-pending'), 'FALSE');
+        assert.equal(runProbe('suppress', ['0']), 'FALSE');
+
+        // 2) _manualArchiveInFlight == 1 -> suppress TRUE even without pending file
+        assert.equal(runProbe('suppress', ['1']), 'TRUE', 'In-flight manual archive must suppress EnsureNativeDaemonRunning');
+
+        // 3) Fresh .archive-task-pending.json -> has-pending TRUE & suppress TRUE
+        arch.writePendingArchiveTask(fakeArch, { action: 'archive-and-restart', convDir, archiveDir: fakeArch });
+        assert.equal(runProbe('has-pending'), 'TRUE', 'Fresh .archive-task-pending.json must be detected');
+        assert.equal(runProbe('suppress', ['0']), 'TRUE', 'Pending archive handoff must suppress EnsureNativeDaemonRunning');
+
+        // 4) Stale (>120s) .archive-task-pending.json -> has-pending FALSE, suppress FALSE, and claim auto-cleans stale file
+        const staleIso = new Date(Date.now() - 180000).toISOString();
+        const fakePendingPath = path.join(fakeArch, '.archive-task-pending.json');
+        fs.writeFileSync(fakePendingPath, JSON.stringify({ schema: 1, id: 'stale-1', requestedAt: staleIso }), 'utf8');
+        assert.equal(runProbe('has-pending'), 'FALSE', 'Stale (>120s) pending handoff must expire');
+        assert.equal(runProbe('suppress', ['0']), 'FALSE');
+        assert.equal(runProbe('claim', [ROOT]), 'INFLIGHT=0');
+        assert.equal(fs.existsSync(fakePendingPath), false, 'Watcher claim path must clean stale >120s pending file');
+
+        // 5) Fresh handoff .archive-task-active.json (pid=0, handoff=true, <30s) -> suppress TRUE
+        arch.writeActiveArchiveTask(fakeArch, { action: 'archive-and-restart', pid: 0, handoff: true });
+        assert.equal(runProbe('suppress', ['0']), 'TRUE', 'Active handoff lock (<30s) must suppress EnsureNativeDaemonRunning');
+        fs.unlinkSync(path.join(fakeArch, '.archive-task-active.json'));
+
+        // 6) Real end-to-end Watcher claim -> rename .archive-task-claimed-*.json -> Process.Start conversation-archive.mjs --run-task= -> trace written & lock released
+        const isoConv = path.join(csDir, 'empty-conv');
+        fs.mkdirSync(isoConv, { recursive: true });
+        arch.writePendingArchiveTask(fakeArch, {
+          action: 'archive-and-restart',
+          convDir: isoConv,
+          archiveDir: fakeArch,
+          gracefulQuit: false,
+          relaunch: false,
+          waitExitTimeoutMs: 500,
+          pollMs: 50,
+          settleMs: 0,
+        });
+        assert.equal(runProbe('claim', [ROOT]), 'INFLIGHT=0', 'Watcher must claim, execute conversation-archive.mjs --run-task=, and release _manualArchiveInFlight');
+        assert.equal(fs.existsSync(fakePendingPath), false, 'Claimed pending file must be moved/consumed');
+        const leftoverClaimed = fs.readdirSync(fakeArch).filter((f) => f.startsWith('.archive-task-claimed-'));
+        assert.deepEqual(leftoverClaimed, [], 'No leftover .archive-task-claimed-*.json files may remain');
+        const csTracePath = path.join(fakeArch, 'archive-trace.log');
+        assert.equal(fs.existsSync(csTracePath), true, 'Watcher-spawned conversation-archive.mjs --run-task= must execute and emit archive-trace.log');
+        assert.ok(fs.readFileSync(csTracePath, 'utf8').includes('TASK_START'), 'archive-trace.log must confirm real TASK_START execution');
+      }
+    }
+
+    await daemon.stop(false, { skipAutoArchive: true });
+  } finally {
+    if (dummyWatcherProc && !dummyWatcherProc.killed) {
+      try { dummyWatcherProc.kill(); } catch {}
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('checkStorageGuardAndNotify suppresses banner when 0 archivable subagents and LS memory is below threshold', async () => {
+  const tmpRoot = mkTmp('prism-sg-nothing-archivable-');
+  const convDir = path.join(tmpRoot, 'conversations');
+  const archiveDir = path.join(tmpRoot, 'conversations_archive');
+  const statePath = path.join(tmpRoot, 'storage-guard-state.json');
+  fs.mkdirSync(convDir, { recursive: true });
+  fs.mkdirSync(archiveDir, { recursive: true });
+
+  const daemon = new PrismDaemon({
+    rootDir: ROOT,
+    enableStorageGuardTimer: false,
+    storageGuardStatePath: statePath,
+  });
+  try {
+    let bannerEvalCount = 0;
+    daemon.sessions.set('ws://local-sg-test', {
+      scopeKey: 'local',
+      session: {
+        closed: false,
+        evaluate: async (expr) => {
+          if (String(expr || '').includes(STORAGE_GUARD_ROOT_ID)) bannerEvalCount += 1;
+          return { shown: true };
+        },
+      },
+    });
+    const now = Date.now();
+    // Simulate >1.5GB of preserved main chats (warn=true via totalMb) with 0 archivable subagents and normal LS RAM (933MB)
+    const mainId = makeGuid(701);
+    const mainDbPath = path.join(convDir, `${mainId}.db`);
+    fs.writeFileSync(mainDbPath, Buffer.alloc(0));
+    fs.truncateSync(mainDbPath, 1600 * 1024 * 1024);
+    const res = await daemon._checkStorageGuardAndNotify({
+      convDir,
+      archiveDir,
+      lsMemoryMb: 933,
+      summaries: new Map([[mainId, { title: 'Main Chat', status: 'IDLE', lastModifiedMs: now - 3600000 }]]),
+      checkIdle: async () => ({ idle: true }),
+      now,
+    });
+    assert.equal(res.shown, false);
+    assert.equal(res.reason, 'nothing-archivable');
+    assert.equal(res.health?.warn, true);
+    assert.equal(res.health?.archivableSubagentCount, 0);
+    assert.equal(bannerEvalCount, 0);
+  } finally {
+    await daemon.stop(false, { skipAutoArchive: true });
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

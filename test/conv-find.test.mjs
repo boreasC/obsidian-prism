@@ -8,7 +8,8 @@ import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(import.meta.dirname, '..');
 const cdp = require(path.join(ROOT, 'cdp.js'));
-const inlineDiffMod = require(path.join(ROOT, 'vendor', 'inline-diff', 'inline-diff-client.js'));
+const convFindUi = require(path.join(ROOT, 'vendor', 'conv-find', 'conv-find-ui.js'));
+const convFindMod = require(path.join(ROOT, 'vendor', 'conv-find', 'conv-find-client.js'));
 
 function createRichMockEnv() {
   const winListeners = new Map();
@@ -287,7 +288,7 @@ test('Ctrl+Shift+F finds user message bubbles (including cross-span text & trail
   convView.append(viewport, inputBox, navRail);
   env.body.appendChild(convView);
 
-  const ctl = inlineDiffMod.createInlineDiffClient({ win: env.win, doc: env.doc, getLang: () => 'zh-CN' });
+  const ctl = convFindMod.createConvFindClient({ win: env.win, doc: env.doc, getLang: () => 'zh-CN' });
 
   // Plain Ctrl+F (no shiftKey) must NOT open Obsidian Prism overlay
   const plainCtrlF = env.win.dispatchEvent({ type: 'keydown', key: 'f', code: 'KeyF', ctrlKey: true, shiftKey: false, altKey: false, target: env.body });
@@ -383,7 +384,7 @@ test('Ctrl+Shift+F finds user message bubbles (including cross-span text & trail
   assert.equal(env.hlMap.has('ag-find-active'), false);
   assert.equal(env.doc.activeElement, prevFocusEl);
 
-  // 5) Open again + verify full destroy cleanup + INLINE_DIFF_REMOVE_EXPRESSION includes ag-find cleanup
+  // 5) Open again + verify full destroy cleanup + CONV_FIND_REMOVE_EXPRESSION & REMOVE_EXPRESSION include ag-find cleanup
   ctl.openConvFind();
   assert.equal(ctl.getDebugState().findOpen, true);
   ctl.destroy();
@@ -391,10 +392,11 @@ test('Ctrl+Shift+F finds user message bubbles (including cross-span text & trail
   assert.equal(env.hlMap.has('ag-find-match'), false);
   assert.equal(env.hlMap.has('ag-find-active'), false);
 
-  assert.doesNotThrow(() => new vm.Script(cdp.INLINE_DIFF_REMOVE_EXPRESSION));
-  assert.ok(cdp.INLINE_DIFF_REMOVE_EXPRESSION.includes('ag-find-match'));
+  assert.doesNotThrow(() => new vm.Script(cdp.CONV_FIND_REMOVE_EXPRESSION));
+  assert.ok(cdp.CONV_FIND_REMOVE_EXPRESSION.includes('ag-find-match'));
   assert.ok(cdp.REMOVE_EXPRESSION.includes('ag-find-active'));
-  assert.ok(Buffer.byteLength(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG), 'utf8') < 549500);
+  assert.ok(cdp.REMOVE_EXPRESSION.includes('ag-prism-conv-find-css'));
+  assert.ok(Buffer.byteLength(cdp.buildInjectExpression(cdp.DEFAULT_CONFIG, { noDiskCache: true }), 'utf8') < 390000);
 });
 
 test('Ctrl+Shift+F scans through display:contents / checkVisibility=false subtrees and upward history paging loads unloaded earlier turns', async () => {
@@ -432,7 +434,7 @@ test('Ctrl+Shift+F scans through display:contents / checkVisibility=false subtre
     }
   });
 
-  const ctl = inlineDiffMod.createInlineDiffClient({ win: env.win, doc: env.doc, getLang: () => 'zh-CN' });
+  const ctl = convFindMod.createConvFindClient({ win: env.win, doc: env.doc, getLang: () => 'zh-CN' });
   ctl.openConvFind();
   const bar = convView.querySelector('.ag-cs-conv-find');
   const findInput = bar.querySelector('.ag-cs-conv-find-input');
@@ -458,4 +460,87 @@ test('Ctrl+Shift+F scans through display:contents / checkVisibility=false subtre
   assert.equal(ctl.getDebugState().findMatchCount, 1);
 
   ctl.destroy();
+});
+
+test('Channel 18 convFind satisfies 9-locale i18n, CSS hygiene, V8 .prop IC, budget, and inject/teardown lifecycle', () => {
+  const ch = cdp.findChannel('convFind');
+  assert.ok(ch, 'convFind channel must be registered in CHANNEL_REGISTRY');
+  assert.equal(ch.channelNumber, 18);
+  assert.equal(ch.shouldEnable(cdp.DEFAULT_CONFIG), true);
+
+  const expr = cdp.buildConvFindInjectExpression(cdp.DEFAULT_CONFIG, { noDiskCache: true });
+  const bytes = Buffer.byteLength(expr, 'utf8');
+  assert.ok(bytes > 0 && bytes <= ch.budgetBytes, `convFind payload ${bytes} B exceeds ${ch.budgetBytes} B`);
+  assert.doesNotThrow(() => new vm.Script(expr), 'convFind inject expression must parse cleanly');
+  assert.ok(expr.includes('.addEventListener('), 'convFind must preserve native .prop V8 IC');
+
+  // CSS hygiene
+  assert.equal(/[^\x00-\x7f]/.test(convFindUi.CONV_FIND_CSS), false, 'CONV_FIND_CSS must be pure ASCII');
+  assert.equal(/:has\(/.test(convFindUi.CONV_FIND_CSS), false, 'CONV_FIND_CSS must have 0 :has()');
+  assert.equal(/:is\(/.test(convFindUi.CONV_FIND_CSS), false, 'CONV_FIND_CSS must have 0 :is()');
+  assert.equal(/\*/.test(convFindUi.CONV_FIND_CSS.replace(/\/\*/g, '').replace(/\*\//g, '')), false, 'CONV_FIND_CSS must have 0 universal *');
+  assert.equal(
+    (convFindUi.CONV_FIND_CSS.match(/\{/g) || []).length,
+    (convFindUi.CONV_FIND_CSS.match(/\}/g) || []).length,
+    'CONV_FIND_CSS braces must balance'
+  );
+  assert.ok(convFindUi.CONV_FIND_CSS.includes('data-ag-cs-blur-p="1"'));
+
+  // 9-locale completeness + 0 CJK in non-CJK locales
+  const locales9 = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'tr'];
+  const nonCjk = new Set(['en', 'ko', 'es', 'fr', 'de', 'tr']);
+  const cjkRe = /[\u3400-\u9FFF\uF900-\uFAFF]/;
+  for (const [key, row] of Object.entries(convFindUi.FIND_I18N)) {
+    for (const loc of locales9) {
+      assert.ok(typeof row[loc] === 'string' && row[loc].length > 0, `FIND_I18N.${key}[${loc}] missing`);
+      if (nonCjk.has(loc)) {
+        assert.equal(cjkRe.test(row[loc]), false, `FIND_I18N.${key}[${loc}] leaked CJK: ${row[loc]}`);
+      }
+    }
+  }
+
+  // File hygiene: 0 BOM, 0 CRLF, 0 innerHTML/eval/new Function
+  for (const rel of ['vendor/conv-find/conv-find-ui.js', 'vendor/conv-find/conv-find-search.js', 'vendor/conv-find/conv-find-client.js']) {
+    const buf = fs.readFileSync(path.join(ROOT, rel));
+    const txt = buf.toString('utf8');
+    assert.equal(buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf, false, `${rel} must have 0 BOM`);
+    assert.equal(buf.includes(0x0d), false, `${rel} must have 0 CRLF`);
+    assert.equal(/\.\s*(?:innerHTML|outerHTML)\s*[+]?=(?!=)|\.\s*insertAdjacentHTML\s*\(/.test(txt), false, `${rel} must have 0 innerHTML writes`);
+    assert.equal(/\beval\s*\(/.test(txt), false, `${rel} must have 0 eval()`);
+    assert.equal(/new\s+Function\b/.test(txt), false, `${rel} must have 0 new Function`);
+  }
+
+  // Inject + Turkish UI + teardown in VM sandbox
+  const env = createRichMockEnv();
+  env.doc.readyState = 'complete';
+  env.doc.title = 'Antigravity';
+  env.win.document = env.doc;
+  env.win.location = { href: 'vscode-file://vscode-app/workbench.html' };
+  env.win.setTimeout = setTimeout;
+  env.win.clearTimeout = clearTimeout;
+  env.win.window = env.win;
+  env.win.globalThis = env.win;
+  env.win.self = env.win;
+  env.win.top = env.win;
+  env.win.__agPrism = { getState: () => ({ cfg: { language: 'tr' } }) };
+
+  const convView = env.makeEl('div', { 'data-testid': 'conversation-view', 'data-cascade-id': 'cid-tr-1' });
+  const msg = env.makeEl('div', { 'data-testid': 'user-message-bubble' });
+  msg.textContent = 'Merhaba dünya';
+  convView.appendChild(msg);
+  env.body.appendChild(convView);
+
+  const mountRes = vm.runInNewContext(expr, env.win);
+  assert.equal(mountRes?.ok, true);
+  assert.equal(mountRes?.status, 'mounted');
+  assert.ok(env.win.__agPrismConvFind);
+  assert.equal(env.win.__agPrismConvFind.getDebugState().styleMounted, true);
+  assert.equal(env.win.__agPrismConvFind.openConvFind(), true);
+  assert.equal(convView.querySelector('.ag-cs-conv-find-input')?.placeholder, 'Sohbette ara (istemler dahil)...');
+
+  const rmRes = vm.runInNewContext(cdp.CONV_FIND_REMOVE_EXPRESSION, env.win);
+  assert.equal(rmRes?.ok, true);
+  assert.equal(env.win.__agPrismConvFind, undefined);
+  assert.equal(env.doc.getElementById('ag-prism-conv-find-css'), null);
+  assert.equal(convView.querySelector('.ag-cs-conv-find'), null);
 });

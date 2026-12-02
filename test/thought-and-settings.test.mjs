@@ -1,11 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const cdp = require('../cdp.js');
 const i18nCore = require('../i18n-core.js');
 const i18nLocales = require('../i18n-locales.js');
 const settingsPanel = require('../settings-panel.js');
+const { PrismDaemon } = await import('../sidecars/daemon/main.mjs');
 
 function createMockDomEnv(initialTheme = 'dark') {
   const storeMap = new Map([['ag-prism:settings-open', '1']]);
@@ -363,7 +369,7 @@ test('mountOrSyncSettingsSection mounts all 27 settings (including omniModule, l
     assert.equal(sec.getAttribute('data-agy-no-translate'), 'true');
     assert.equal(sec.getAttribute('data-antigravity-zh-skip'), '1');
     const allRows = sec.querySelectorAll('[data-ag-cs-row]');
-    assert.equal(allRows.length, 36, 'Must render all 36 setting rows');
+    assert.equal(allRows.length, 38, 'Must render all 38 setting rows');
     const interactionGrp = sec.querySelector('[data-ag-cs-group="interaction"]');
     const interactionRowKeys = interactionGrp.querySelectorAll('[data-ag-cs-row]').map((r) => r.getAttribute('data-ag-cs-row'));
     assert.ok(interactionRowKeys.includes('sidebarNavFold'), 'interaction group must include sidebarNavFold');
@@ -434,11 +440,14 @@ test('mountOrSyncSettingsSection mounts all 27 settings (including omniModule, l
     await new Promise((r) => setTimeout(r, 25));
     assert.equal(clipboardWrites.length, 1);
     const exportedObj = JSON.parse(clipboardWrites[0]);
-    assert.equal(Object.keys(exportedObj.settings).length, 37);
+    assert.equal(Object.keys(exportedObj.settings).length, 47);
+    assert.equal(exportedObj.settings.homeGlow, true);
+    assert.equal(exportedObj.settings.darkAura, 'balanced');
+    assert.equal(exportedObj.settings.darkAuraStyle, 'prism');
     assert.equal(exportedObj.settings.convRipple, 'off');
     assert.equal(exportedObj.settings.autoArchiveOnExit, false);
     assert.equal(exportedObj.settings.effortMemory, 'on');
-    assert.equal(exportedObj.settings.periodicModelPicker, 'on');
+    assert.equal(exportedObj.settings.periodicModelPicker, 'standard');
     assert.equal(exportedObj.settings.sidebarNavFold, 'off');
     assert.equal(exportedObj.settings.scrollBottomMotion, 'smooth');
     assert.equal(exportedObj.settings.updateChannel, 'stable');
@@ -683,16 +692,45 @@ test('settings-panel lazy foldBody deferral on collapsed mount, memoized syncRoo
     // Updating state while collapsed updates fold summary in O(1) without building or scanning buttons
     state.palette = 'warm';
     mountOrSync();
-    assert.equal(summaryEl.textContent, 'zh-CN:warm:ultra');
+    assert.equal(summaryEl.textContent, 'auto:warm:ultra');
     assert.equal(foldBody.children.length, 0);
     assert.equal(matchCalls, 0);
 
-    // First click on foldHead lazily constructs all 36 rows and 6 groups
+    // First click on foldHead lazily constructs all 38 rows and 6 groups
     foldHead.click();
     assert.equal(sec.getAttribute('data-open'), '1');
     assert.equal(sec.getAttribute('data-body-built'), '1');
-    assert.equal(sec.querySelectorAll('[data-ag-cs-row]').length, 36);
+    assert.equal(sec.querySelectorAll('[data-ag-cs-row]').length, 38);
     assert.equal(sec.querySelectorAll('.ag-cs-settings-group').length, 6);
+    assert.equal(sec.querySelector('button[data-ag-cs-repo-sync]')?.getAttribute('data-tone'), 'secondary');
+    assert.equal(sec.querySelector('button[data-ag-cs-update-check]')?.getAttribute('data-tone'), null);
+    assert.equal(sec.querySelector('button[data-ag-cs-archive-restart]')?.getAttribute('data-tone'), 'amber');
+    assert.equal(sec.querySelector('button[data-ag-cs-storage-restore]')?.getAttribute('data-tone'), 'secondary');
+    assert.equal(sec.querySelector('button[data-ag-cs-storage-archive]')?.getAttribute('data-tone'), 'secondary');
+    assert.equal(sec.querySelector('button[data-ag-cs-gomemlimit-clear]')?.getAttribute('data-tone'), 'secondary');
+    assert.ok(sec.querySelector('.ag-cs-credit-top .ag-cs-credit-repo'), 'Credits cards must use 2-row top/meta structure');
+    assert.ok(sec.querySelector('.ag-cs-credit-meta'), 'Credits cards must include .ag-cs-credit-meta line');
+    assert.equal(sec.querySelector('.ag-cs-about-credits .shrink-0'), null, 'Credits cards must not use single-row shrink-0 layout');
+    const archRestartBtn = sec.querySelector('button[data-ag-cs-archive-restart]');
+    const restoreBtn = sec.querySelector('button[data-ag-cs-storage-restore]');
+    const archiveBtn = sec.querySelector('button[data-ag-cs-storage-archive]');
+    assert.equal(archRestartBtn.parentElement, restoreBtn.parentElement);
+    assert.equal(archRestartBtn.parentElement, archiveBtn.parentElement);
+    const aboutBox = sec.querySelector('[data-ag-cs-about="1"]');
+    const actionRow = archRestartBtn.closest('.ag-cs-about-repo-row');
+    const autoExitRow = sec.querySelector('[data-ag-cs-auto-archive-exit="off"]').closest('.ag-cs-about-repo-row');
+    assert.ok(aboutBox.children.indexOf(actionRow) > -1 && aboutBox.children.indexOf(actionRow) < aboutBox.children.indexOf(autoExitRow));
+    const ch9Style = doc.getElementById('ag-prism-settings-v101-css');
+    assert.ok(ch9Style, 'Expanding settings body must inject Channel 9 settings CSS even when #ag-prism-css is present');
+    assert.ok(ch9Style.textContent.includes('.ag-cs-settings-topdeck') && ch9Style.textContent.includes('.ag-cs-subtabs') && ch9Style.textContent.includes('.ag-cs-tone-dot'));
+    assert.ok(ch9Style.textContent.includes('[data-tone="amber"]') && ch9Style.textContent.includes('#92400E'));
+    assert.ok(ch9Style.textContent.includes('.ag-cs-credit-top') && ch9Style.textContent.includes('max-height:280px'));
+    assert.ok(ch9Style.textContent.includes('.ag-cs-thought-cfg-box') && ch9Style.textContent.includes('@media (max-width:640px){html[data-ag-cs-style] #ag-cs-settings-sec .ag-cs-thought-grid'));
+    assert.ok(ch9Style.textContent.indexOf('.ag-cs-about-box a[href]{') > -1 && ch9Style.textContent.indexOf('.ag-cs-about-box a[href]{') < ch9Style.textContent.indexOf('.ag-cs-about-credits a[href]{'));
+    assert.ok(ch9Style.textContent.indexOf(':is(.ag-cs-license-pre,.ag-cs-about-box pre){') > -1 && ch9Style.textContent.indexOf(':is(.ag-cs-license-pre,.ag-cs-about-box pre){') < ch9Style.textContent.indexOf('.ag-cs-about-box pre[data-ag-cs-storage-detail="1"]{'));
+    assert.ok(ch9Style.textContent.includes('.ag-prism-wp-sliders') && ch9Style.textContent.includes('gap:12px 18px') && ch9Style.textContent.includes('.ag-prism-wp-slider-val'));
+    assert.equal(ch9Style.textContent.includes(':has('), false, 'Channel 9 settings CSS must contain 0 :has() selectors');
+    assert.equal(/[^\x09\x0a\x0d\x20-\x7e]/.test(ch9Style.textContent), false, 'Channel 9 settings CSS must be pure ASCII');
     const callsAfterExpand = matchCalls;
     assert.ok(callsAfterExpand > 0);
 
@@ -716,5 +754,526 @@ test('settings-panel lazy foldBody deferral on collapsed mount, memoized syncRoo
     else globalThis.window = prevWin;
     if (prevStorage === undefined) delete globalThis.localStorage;
     else globalThis.localStorage = prevStorage;
+  }
+});
+
+test('Channel 9 hot-reload destroys stale settings node (clearing thought handle) and PrismDaemon self-heals settings & wallpaper hashes without spinning', async () => {
+  const ch9Expr = cdp.buildSettingsChannelExpression();
+  const hashMatch = /const targetHash = "([^"]+)"/.exec(ch9Expr);
+  assert.ok(hashMatch && hashMatch[1], 'Channel 9 expression must embed targetHash');
+  const expectedHash = hashMatch[1];
+
+  const { doc } = createMockDomEnv('dark');
+  const panel = doc.querySelector('.p-6') || doc.body;
+  const staleSec = doc.createElement('div');
+  staleSec.id = 'ag-cs-settings-sec';
+  let mascotDisposed = false;
+  let wpDestroyed = false;
+  let sgDestroyed = false;
+  staleSec.__agMascotStageApi = { dispose() { mascotDisposed = true; } };
+  staleSec.__prismThoughtUiHandle = { box: {} };
+  const wpSlot = doc.createElement('div');
+  wpSlot.setAttribute('data-testid', 'prism-wallpaper-slot');
+  wpSlot.__agPrismWpUiHandle = { destroy() { wpDestroyed = true; } };
+  const sgSlot = doc.createElement('div');
+  sgSlot.setAttribute('data-testid', 'prism-suggester-slot');
+  sgSlot.__agPrismSgUiHandle = { destroy() { sgDestroyed = true; } };
+  staleSec.appendChild(wpSlot);
+  staleSec.appendChild(sgSlot);
+  panel.appendChild(staleSec);
+
+  let syncCalled = false;
+  let remountedThought = false;
+  let remountedWp = false;
+  let remountedSg = false;
+
+  const sandbox = {
+    document: doc,
+    window: null,
+    globalThis: null,
+    setTimeout,
+    clearTimeout,
+    console,
+    Map,
+    Set,
+    WeakMap,
+    WeakSet,
+    JSON,
+    Object,
+    Array,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    Math,
+    Date,
+    Promise,
+    Error,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  sandbox.top = sandbox;
+  sandbox.__agPrismSettingsPanel = { __prismCodeHash: 'stale-old-hash-1286lph' };
+  sandbox.__agCsLocales = { __isFullLocales: true };
+  sandbox.__agPrism = {
+    sync() {
+      syncCalled = true;
+      assert.equal(doc.getElementById('ag-cs-settings-sec'), null, 'stale #ag-cs-settings-sec must be removed before sync() rebuilds it');
+      const freshSec = doc.createElement('div');
+      freshSec.id = 'ag-cs-settings-sec';
+      freshSec.__prismMountThoughtUi = () => { remountedThought = true; };
+      freshSec.__prismMountWp = () => { remountedWp = true; };
+      freshSec.__prismMountSg = () => { remountedSg = true; };
+      panel.appendChild(freshSec);
+    },
+  };
+
+  const res = vm.runInNewContext(ch9Expr, sandbox);
+  assert.equal(res.ok, true);
+  assert.equal(res.codeHash, expectedHash);
+  assert.equal(res.reused, undefined, 'stale settingsCodeHash must not be reused');
+  assert.equal(mascotDisposed, true);
+  assert.equal(wpDestroyed, true);
+  assert.equal(sgDestroyed, true);
+  assert.equal(staleSec.__prismThoughtUiHandle, null, 'stale #ag-cs-settings-sec.__prismThoughtUiHandle must be cleared');
+  assert.equal(syncCalled, true);
+  assert.equal(remountedThought, true);
+  assert.equal(remountedWp, true, 'Channel 9 hot-reload must call #ag-cs-settings-sec.__prismMountWp()');
+  assert.equal(remountedSg, true);
+
+  const daemon = new PrismDaemon({
+    rootDir: ROOT,
+    enableStorageGuardTimer: false,
+    enableAutoUpdateTimer: false,
+    silent: true,
+  });
+  daemon.cdp = {
+    ...cdp,
+    PLUGIN_VERSION: cdp.PLUGIN_VERSION,
+    readConfig: () => ({
+      ...cdp.DEFAULT_CONFIG,
+      mascot: 'off',
+      homeLayout: 'off',
+      periodicModelPicker: 'off',
+      telemetryModule: 'off',
+      omniModule: 'off',
+      sidebarStudio: 'off',
+      hostLocalization: 'off',
+      thoughtTranslate: 'off',
+    }),
+  };
+  daemon.codeHash = 'ch1-same-hash';
+  daemon.injectExpr = '(() => ({ status: "ok" }))()';
+
+  const makeEntry = (probeResult, extra = {}) => {
+    const events = [];
+    const entry = {
+      wsUrl: 'ws://127.0.0.1/page/1',
+      pageId: 'p1',
+      title: 'Antigravity',
+      url: 'https://127.0.0.1:13605/c/1',
+      sidebarHostVerified: true,
+      inlineDiffSkipped: true,
+      wallpaperSkipped: true,
+      suggesterSkipped: true,
+      ...extra,
+      session: {
+        closed: false,
+        evaluate: async (expr) => {
+          if (typeof expr === 'string' && expr.includes('__agPrismWallpaper') && !expr.includes('hasWallpaperUi')) {
+            events.push('wp-eval');
+            return { ok: true, status: 'mounted' };
+          }
+          return probeResult;
+        },
+        send: async (method, params) => {
+          if (method === 'Page.removeScriptToEvaluateOnNewDocument') {
+            events.push(`rm:${params.identifier}`);
+            return {};
+          }
+          if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+            events.push('add-doc-script');
+            return { identifier: 'wp-script-new' };
+          }
+          if (method === 'Runtime.evaluate' && params?.expression?.includes('__agPrismSettingsPanel')) {
+            events.push('ch9-deliver');
+            return { result: { value: { ok: true, codeHash: expectedHash } } };
+          }
+          return { result: { value: null } };
+        },
+      },
+    };
+    return { entry, events };
+  };
+
+  const baseProbe = {
+    ready: true,
+    isHostDom: true,
+    prismAttr: cdp.PLUGIN_VERSION,
+    hasPrism: true,
+    hasRepoBridge: true,
+    hasThoughtBridge: true,
+    hasUsageBridge: true,
+    hasLegacyCss: false,
+    codeHash: 'ch1-same-hash',
+  };
+
+  // Case A: Fresh page (never opened settings) -> 0 Channel 9 delivery
+  const fresh = makeEntry({ ...baseProbe, hasSettingsPanel: false, hasSettingsDialog: false, settingsCodeHash: '', needsSettingsChannel: false });
+  await daemon.verifyAndHealEntry(fresh.entry, true);
+  assert.equal(fresh.events.filter((e) => e === 'ch9-deliver').length, 0);
+
+  // Case B: Previously opened settings (now closed), stale settingsCodeHash -> 1 Channel 9 delivery
+  const staleClosed = makeEntry({ ...baseProbe, hasSettingsPanel: true, hasSettingsDialog: false, settingsCodeHash: '1286lph', needsSettingsChannel: false });
+  await daemon.verifyAndHealEntry(staleClosed.entry, true);
+  assert.equal(staleClosed.events.filter((e) => e === 'ch9-deliver').length, 1);
+
+  // Case C: Up-to-date settingsCodeHash -> 0 Channel 9 delivery
+  const upToDate = makeEntry({ ...baseProbe, hasSettingsPanel: true, hasSettingsDialog: true, settingsCodeHash: expectedHash, needsSettingsChannel: false });
+  await daemon.verifyAndHealEntry(upToDate.entry, true);
+  assert.equal(upToDate.events.filter((e) => e === 'ch9-deliver').length, 0);
+
+  // Case D: Non-settings dialog without settings panel/hash -> must NOT falsely trigger settingsHashMismatch
+  const nonSettingsDialog = makeEntry({ ...baseProbe, hasSettingsPanel: false, hasSettingsDialog: true, settingsCodeHash: '', needsSettingsChannel: false });
+  await daemon.verifyAndHealEntry(nonSettingsDialog.entry, true);
+  assert.equal(nonSettingsDialog.events.filter((e) => e === 'ch9-deliver').length, 0);
+
+  // Case E & F: Stale wallpaperCodeHash + stale settingsCodeHash -> replaces wallpaperScriptId, evaluates wallpaperExpr BEFORE Channel 9, and stops spinning once hash matches
+  daemon.wallpaperExpr = '(() => { const targetHash = "wp-hash-new"; window.__agPrismWallpaper = { __prismCodeHash: targetHash }; return { ok: true }; })()';
+  daemon._wallpaperHashSource = daemon.wallpaperExpr;
+  daemon.wallpaperCodeHash = 'wp-hash-new';
+  const wpHeal = makeEntry(
+    {
+      ...baseProbe,
+      hasWallpaper: true,
+      hasWallpaperUi: true,
+      wallpaperCodeHash: 'wp-hash-old',
+      hasSettingsPanel: true,
+      hasSettingsDialog: true,
+      settingsCodeHash: '1286lph',
+      needsSettingsChannel: false,
+    },
+    {
+      wallpaperSkipped: false,
+      wallpaperMounted: true,
+      wallpaperScriptId: 'wp-script-old',
+      lastWallpaperScriptHash: 'wp-hash-old',
+    }
+  );
+  await daemon.verifyAndHealEntry(wpHeal.entry, true);
+  assert.ok(wpHeal.events.includes('rm:wp-script-old'), 'must remove stale wallpaperScriptId on hash mismatch');
+  assert.equal(wpHeal.entry.wallpaperScriptId, 'wp-script-new');
+  assert.equal(wpHeal.entry.lastWallpaperScriptHash, 'wp-hash-new');
+  assert.ok(wpHeal.events.includes('wp-eval'), 'must evaluate wallpaperExpr on wallpaperHashMismatch to break infinite spin');
+  assert.ok(wpHeal.events.includes('ch9-deliver'));
+  assert.ok(
+    wpHeal.events.indexOf('wp-eval') < wpHeal.events.indexOf('ch9-deliver'),
+    'Channel 9 delivery must run AFTER wallpaper hot-reload to avoid double rebuild'
+  );
+
+  // Follow-up probe with updated wallpaperCodeHash must NOT re-evaluate or spin
+  wpHeal.events.length = 0;
+  wpHeal.entry.session.evaluate = async () => ({
+    ...baseProbe,
+    hasWallpaper: true,
+    hasWallpaperUi: true,
+    wallpaperCodeHash: 'wp-hash-new',
+    hasSettingsPanel: true,
+    hasSettingsDialog: true,
+    settingsCodeHash: expectedHash,
+    needsSettingsChannel: false,
+  });
+  await daemon.verifyAndHealEntry(wpHeal.entry, true);
+  assert.equal(wpHeal.events.length, 0, 'Once wallpaperCodeHash matches, verifyAndHealEntry must settle with 0 further heals');
+
+  await daemon.stop(false, { skipAutoArchive: true });
+});
+
+test('settings-panel export/import/reset regression for ext-beta4 settings and periodicModelPicker 3-state roundtrip', () => {
+  const { buildSanitizedConfigExport, validateImportedConfigJson, getDefaultSettingsPatch } = settingsPanel;
+
+  // 1. getDefaultSettingsPatch includes all 47 keys (ext-beta4 + periodicModelPicker 3-state) with exact defaults
+  const defaults = getDefaultSettingsPatch();
+  assert.equal(Object.keys(defaults).length, 47);
+  assert.equal(defaults.telemetryQuotaMode, 'compact');
+  assert.equal(defaults.projectPartitions, 'off');
+  assert.equal(defaults.performanceMode, 'balanced');
+  assert.equal(defaults.ignoreReducedMotion, false);
+  assert.equal(defaults.chatFont, 'default');
+  assert.equal(defaults.chatFontCustom, '');
+  assert.equal(defaults.codeFont, 'default');
+  assert.equal(defaults.codeFontCustom, '');
+  assert.equal(defaults.periodicModelPicker, 'standard');
+
+  // 2. buildSanitizedConfigExport preserves valid values, maps legacy values, coerces booleans, and sanitizes custom font strings
+  const exportedValid = buildSanitizedConfigExport(
+    {
+      telemetryQuotaMode: 'both',
+      projectPartitions: 'on',
+      performanceMode: 'quality',
+      ignoreReducedMotion: true,
+      chatFont: 'harmony',
+      chatFontCustom: 'Inter, Noto Sans SC',
+      codeFont: 'custom',
+      codeFontCustom: 'JetBrains Mono, Fira Code',
+      periodicModelPicker: 'keyboard3d',
+    },
+    null,
+    '1.0.8'
+  );
+  assert.equal(exportedValid.settings.telemetryQuotaMode, 'both');
+  assert.equal(exportedValid.settings.projectPartitions, 'on');
+  assert.equal(exportedValid.settings.performanceMode, 'quality');
+  assert.equal(exportedValid.settings.ignoreReducedMotion, true);
+  assert.equal(exportedValid.settings.chatFont, 'harmony');
+  assert.equal(exportedValid.settings.chatFontCustom, 'Inter, Noto Sans SC');
+  assert.equal(exportedValid.settings.codeFont, 'custom');
+  assert.equal(exportedValid.settings.codeFontCustom, 'JetBrains Mono, Fira Code');
+  assert.equal(exportedValid.settings.periodicModelPicker, 'keyboard3d');
+
+  // Roundtrip export -> import preserves all 3 periodicModelPicker states + all ext-beta4 keys
+  for (const ppMode of ['standard', 'keyboard3d', 'off']) {
+    const exp = buildSanitizedConfigExport(
+      { periodicModelPicker: ppMode, telemetryQuotaMode: 'both', projectPartitions: 'on', performanceMode: 'performance' },
+      null,
+      '1.0.8'
+    );
+    assert.equal(exp.settings.periodicModelPicker, ppMode);
+    const imp = validateImportedConfigJson(JSON.stringify(exp));
+    assert.equal(imp.ok, true);
+    assert.equal(imp.settings.periodicModelPicker, ppMode);
+    assert.equal(imp.settings.telemetryQuotaMode, 'both');
+    assert.equal(imp.settings.projectPartitions, 'on');
+    assert.equal(imp.settings.performanceMode, 'performance');
+  }
+
+  const overlongFont = 'A'.repeat(180);
+  const exportedNormalized = buildSanitizedConfigExport(
+    {
+      telemetryQuotaMode: 'invalid-quota',
+      projectPartitions: true,
+      performanceMode: 'eco',
+      ignoreReducedMotion: 'on',
+      chatFont: 'custom',
+      chatFontCustom: `Inter\0\r\n,${overlongFont}`,
+      codeFont: 'custom',
+      codeFontCustom: `Fira\0Code\r\n${overlongFont}`,
+      periodicModelPicker: '3d',
+    },
+    null,
+    '1.0.8'
+  );
+  assert.equal(exportedNormalized.settings.telemetryQuotaMode, 'compact');
+  assert.equal(exportedNormalized.settings.projectPartitions, 'on');
+  assert.equal(exportedNormalized.settings.performanceMode, 'performance');
+  assert.equal(exportedNormalized.settings.ignoreReducedMotion, true);
+  assert.equal(exportedNormalized.settings.chatFont, 'custom');
+  assert.equal(exportedNormalized.settings.chatFontCustom.length, 160);
+  assert.equal(/[\0\r\n]/.test(exportedNormalized.settings.chatFontCustom), false);
+  assert.equal(exportedNormalized.settings.chatFontCustom, `Inter,${'A'.repeat(154)}`);
+  assert.equal(exportedNormalized.settings.codeFont, 'custom');
+  assert.equal(exportedNormalized.settings.codeFontCustom.length, 160);
+  assert.equal(/[\0\r\n]/.test(exportedNormalized.settings.codeFontCustom), false);
+  assert.equal(exportedNormalized.settings.codeFontCustom, `FiraCode${'A'.repeat(152)}`);
+  assert.equal(exportedNormalized.settings.periodicModelPicker, 'keyboard3d');
+
+  const exportedAutoFalse = buildSanitizedConfigExport(
+    {
+      projectPartitions: false,
+      performanceMode: 'auto',
+      ignoreReducedMotion: 'off',
+      chatFontCustom: 12345,
+      codeFontCustom: null,
+      periodicModelPicker: false,
+    },
+    null,
+    '1.0.8'
+  );
+  assert.equal(exportedAutoFalse.settings.projectPartitions, 'off');
+  assert.equal(exportedAutoFalse.settings.performanceMode, 'balanced');
+  assert.equal(exportedAutoFalse.settings.ignoreReducedMotion, false);
+  assert.equal(exportedAutoFalse.settings.chatFontCustom, '');
+  assert.equal(exportedAutoFalse.settings.codeFontCustom, '');
+  assert.equal(exportedAutoFalse.settings.periodicModelPicker, 'off');
+
+  // 3. validateImportedConfigJson handles valid values, legacy mappings, coercions, control-char stripping, 160-char clamp, and invalid rejections
+  const importedValid = validateImportedConfigJson(
+    JSON.stringify({
+      settings: {
+        telemetryQuotaMode: 'both',
+        projectPartitions: 'on',
+        performanceMode: 'performance',
+        ignoreReducedMotion: true,
+        chatFont: 'custom',
+        chatFontCustom: 'LXGW WenKai, Inter',
+        codeFont: 'custom',
+        codeFontCustom: 'Cascadia Code, monospace',
+        periodicModelPicker: 'keyboard3d',
+      },
+    })
+  );
+  assert.equal(importedValid.ok, true);
+  assert.deepEqual(importedValid.settings, {
+    telemetryQuotaMode: 'both',
+    projectPartitions: 'on',
+    performanceMode: 'performance',
+    ignoreReducedMotion: true,
+    chatFont: 'custom',
+    chatFontCustom: 'LXGW WenKai, Inter',
+    codeFont: 'custom',
+    codeFontCustom: 'Cascadia Code, monospace',
+    periodicModelPicker: 'keyboard3d',
+  });
+
+  const importedCoerced = validateImportedConfigJson(
+    JSON.stringify({
+      settings: {
+        projectPartitions: true,
+        performanceMode: 'auto',
+        ignoreReducedMotion: 'on',
+        chatFont: 'noto-sans',
+        chatFontCustom: `Noto\0Sans\r\n${'B'.repeat(170)}`,
+        codeFont: 'custom',
+        codeFontCustom: `JetBrains\nMono\r\0${'C'.repeat(170)}`,
+        periodicModelPicker: true,
+      },
+    })
+  );
+  assert.equal(importedCoerced.ok, true);
+  assert.equal(importedCoerced.settings.projectPartitions, 'on');
+  assert.equal(importedCoerced.settings.performanceMode, 'balanced');
+  assert.equal(importedCoerced.settings.ignoreReducedMotion, true);
+  assert.equal(importedCoerced.settings.chatFont, 'noto-sans');
+  assert.equal(importedCoerced.settings.chatFontCustom.length, 160);
+  assert.equal(importedCoerced.settings.chatFontCustom, `NotoSans${'B'.repeat(152)}`);
+  assert.equal(importedCoerced.settings.codeFont, 'custom');
+  assert.equal(importedCoerced.settings.codeFontCustom.length, 160);
+  assert.equal(importedCoerced.settings.codeFontCustom, `JetBrainsMono${'C'.repeat(147)}`);
+  assert.equal(importedCoerced.settings.periodicModelPicker, 'standard');
+
+  // Verify all periodicModelPicker legacy aliases (on / 2d / 3d / 3D / lowpower / true / false)
+  const legacyCases = [
+    ['on', 'standard'],
+    ['2d', 'standard'],
+    ['lowpower', 'standard'],
+    ['true', 'standard'],
+    ['3d', 'keyboard3d'],
+    ['3D', 'keyboard3d'],
+    ['false', 'off'],
+    [false, 'off'],
+  ];
+  for (const [rawVal, expected] of legacyCases) {
+    const res = validateImportedConfigJson(JSON.stringify({ settings: { periodicModelPicker: rawVal } }));
+    assert.equal(res.ok, true, `periodicModelPicker=${JSON.stringify(rawVal)} must be accepted`);
+    assert.equal(res.settings.periodicModelPicker, expected);
+  }
+
+  const importedLegacyEcoAndFalse = validateImportedConfigJson(
+    JSON.stringify({
+      settings: {
+        projectPartitions: false,
+        performanceMode: 'eco',
+        ignoreReducedMotion: 'off',
+      },
+    })
+  );
+  assert.equal(importedLegacyEcoAndFalse.ok, true);
+  assert.equal(importedLegacyEcoAndFalse.settings.projectPartitions, 'off');
+  assert.equal(importedLegacyEcoAndFalse.settings.performanceMode, 'performance');
+  assert.equal(importedLegacyEcoAndFalse.settings.ignoreReducedMotion, false);
+
+  const importedBoolStrings = validateImportedConfigJson(JSON.stringify({ settings: { ignoreReducedMotion: 'true' } }));
+  assert.equal(importedBoolStrings.ok, true);
+  assert.equal(importedBoolStrings.settings.ignoreReducedMotion, true);
+
+  const importedBoolStringFalse = validateImportedConfigJson(JSON.stringify({ settings: { ignoreReducedMotion: 'false' } }));
+  assert.equal(importedBoolStringFalse.ok, true);
+  assert.equal(importedBoolStringFalse.settings.ignoreReducedMotion, false);
+
+  // Invalid values must be rejected (not imported)
+  const importedInvalid = validateImportedConfigJson(
+    JSON.stringify({
+      settings: {
+        telemetryQuotaMode: 'full',
+        projectPartitions: 'maybe',
+        performanceMode: 'turbo',
+        ignoreReducedMotion: 'yes',
+        chatFont: 'comic-sans',
+        chatFontCustom: 999,
+        codeFont: 'unknown-font',
+        codeFontCustom: { bad: true },
+        periodicModelPicker: 'hologram',
+      },
+    })
+  );
+  assert.equal(importedInvalid.ok, false);
+  assert.equal(importedInvalid.error, 'no-valid-keys');
+});
+
+test('mountOrSyncSettingsSection mounts via Turkish Görünüm fallback and prioritizes data-prism-anchor="appearance"', () => {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevStorage = globalThis.localStorage;
+
+  const runMount = (setupDialog) => {
+    const { doc, win, storage } = createMockDomEnv('dark');
+    globalThis.document = doc;
+    globalThis.window = win;
+    globalThis.localStorage = storage;
+    setupDialog(doc);
+    const state = settingsPanel.getDefaultSettingsPatch();
+    state.language = 'tr';
+    settingsPanel.mountOrSyncSettingsSection({
+      version: '1.0.9-beta.1',
+      getLang: () => 'tr',
+      uiText: (l) => i18nLocales.getUiStrings(l),
+      isZh: () => false,
+      i18nCore,
+      formatSettingsSummary: () => 'tr',
+      resolveSettingRowActiveValue: (k) => state[k],
+      isSettingButtonMatch: () => false,
+      saveSetting: (k, v) => { state[k] = v; },
+      saveSettingsBatch: (p) => Object.assign(state, p),
+      getThoughtTranslateMode: () => 'off',
+      handledGroupClicks: new WeakSet(),
+      runSettingsGroupGlide: () => {},
+      runGuardedMut: (fn) => fn(),
+    });
+    return doc;
+  };
+
+  try {
+    // 1) Ch4 off / fallback title match with Turkish 'Görünüm'
+    const docTr = runMount((doc) => {
+      const h2 = doc.querySelector('[role="dialog"] h2');
+      h2.textContent = 'Görünüm';
+    });
+    assert.ok(docTr.getElementById(settingsPanel.SETTINGS_SEC_ID), 'Settings panel must mount on Turkish Görünüm heading');
+
+    // 2) Stable anchor attribute priority beats earlier title-matched panel and arbitrary future wordings
+    const docAnchored = runMount((doc) => {
+      const dlg = doc.querySelector('[role="dialog"]');
+      const firstH2 = dlg.querySelector('h2');
+      firstH2.textContent = 'Appearance';
+      const secondPanel = doc.createElement('div');
+      secondPanel.className = 'p-6';
+      secondPanel.id = 'anchored-target-panel';
+      const anchoredH2 = doc.createElement('h2');
+      anchoredH2.textContent = 'Custom Renamed Appearance';
+      anchoredH2.setAttribute('data-prism-anchor', 'appearance');
+      const space = doc.createElement('div');
+      space.className = 'space-y-2';
+      secondPanel.appendChild(anchoredH2);
+      secondPanel.appendChild(space);
+      dlg.appendChild(secondPanel);
+    });
+    const mounted = docAnchored.getElementById(settingsPanel.SETTINGS_SEC_ID);
+    assert.ok(mounted, 'Settings panel must mount via data-prism-anchor="appearance"');
+    assert.equal(mounted.closest('div.p-6')?.id, 'anchored-target-panel', 'Anchored heading must take priority over targetTitles fallback');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.localStorage = prevStorage;
   }
 });

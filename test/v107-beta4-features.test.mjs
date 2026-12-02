@@ -3,9 +3,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
-const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 const cdp = require(path.join(ROOT, 'cdp.js'));
 const locales = require(path.join(ROOT, 'i18n-locales.js'));
@@ -724,16 +725,36 @@ test('v1.0.7-beta.4: ui-runtime switches host-i18n to off reverse-restore on off
     sandbox.__agPrism.sync();
     assert.equal(crab.getAttribute('data-ag-mascot-peek'), '1', 'takeover card must trigger peek');
 
-    // Remove takeover card, open model menu -> mascot stays in peek mode
+    // Remove takeover card, open native model menu -> Issue #58: native model menu must NOT force mascot peek (keeps crabs visible while style.css:534 blocks misclicks)
     tk.remove();
     const mdl = doc.createElement('div');
     mdl.setAttribute('data-testid', 'model-selector-panel');
     doc.body.appendChild(mdl);
     sandbox.__agPrism.sync();
-    assert.equal(crab.getAttribute('data-ag-mascot-peek'), '1', 'model menu must trigger peek');
-
-    // Remove model menu -> mascot leaves peek mode
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-model-menu'), '1', 'native model menu must still mark data-ag-cs-model-menu for pointer-events passthrough');
+    assert.equal(crab.getAttribute('data-ag-mascot-peek'), null, 'native model menu must NOT force mascot peek');
     mdl.remove();
+    sandbox.__agPrism.sync();
+    assert.equal(doc.documentElement.getAttribute('data-ag-cs-model-menu'), null);
+
+    // 3D Periodic Table Picker (data-ag-pp-open="1") must still trigger peek (0fps sleep)
+    doc.documentElement.setAttribute('data-ag-pp-open', '1');
+    sandbox.__agPrism.sync();
+    assert.equal(crab.getAttribute('data-ag-mascot-peek'), '1', '3D periodic table picker must still trigger peek');
+    doc.documentElement.removeAttribute('data-ag-pp-open');
+    sandbox.__agPrism.sync();
+    assert.equal(crab.getAttribute('data-ag-mascot-peek'), null, 'closing periodic picker must exit peek');
+
+    // Queued / running sibling banner above composer card must still trigger peek
+    const queuedBanner = doc.createElement('div');
+    queuedBanner.textContent = 'Queued message';
+    inputBox.insertBefore(queuedBanner, card);
+    sandbox.__agPrism.sync();
+    assert.equal(queuedBanner.getAttribute('data-ag-cs-queued'), '1', 'queued sibling above composer must be marked data-ag-cs-queued="1"');
+    assert.equal(crab.getAttribute('data-ag-mascot-peek'), '1', 'queued card above composer must still trigger peek');
+
+    // Remove queued banner -> mascot leaves peek mode
+    queuedBanner.remove();
     sandbox.__agPrism.sync();
     assert.equal(crab.getAttribute('data-ag-mascot-peek'), null, 'closing overlays must exit peek');
 
@@ -1028,13 +1049,13 @@ test('v1.0.7 / Issue #58: full-body gentle crouch peek (no hard bottom clip) + p
   });
 
   try {
-    // Enter peek mode: actor gently crouches (+3px) at zIndex 8 with data-ag-mascot-peek="1" and ZERO hard bottom clip()
+    // Enter peek mode: actor crouches deeper (+7px) at zIndex 8 with data-ag-mascot-peek="1" and ZERO Canvas ctx.clip()
     clipCalls = 0;
     rig.setState({ yieldMode: 'peek' });
     const peekSnap = rig.getLayoutSnapshot();
     assert.equal(host.getAttribute('data-ag-mascot-peek'), '1', 'peek must preserve data-ag-mascot-peek="1" contract');
     assert.equal(peekSnap.perf.timerIntervalMs, 0, 'reducedMotion must keep 0fps sleep');
-    assert.equal(peekSnap.actors[0].renderCache.lastY, 3, 'gentle crouch peek must lower actor by +3px without hard clipping');
+    assert.equal(peekSnap.actors[0].renderCache.lastY, 7, 'deepened peek crouch must lower actor by +7px without Canvas ctx.clip()');
     assert.equal(clipCalls, 0, 'Issue #58 Bug 1: peek mode must NOT hard-clip lower body via ctx.clip()');
     assert.equal(host.querySelector('.ag-v2-mascot-actor')?.style?.zIndex, '8', 'peek actor z-index must sit at 8 above rim (7) and below cards (12)');
     assert.equal(host.querySelector('.ag-v2-mascot-actor')?.getAttribute('tabindex'), '-1', 'peek actor must keep tabindex="-1"');
@@ -1060,11 +1081,20 @@ test('v1.0.7 / Issue #58: full-body gentle crouch peek (no hard bottom clip) + p
     rig.setRimLight({ active: true, localX: catCx + 1, strength: 0.905, toneKey: 'cobalt', dark: true });
     assert.equal(rig.getLayoutSnapshot().perf.canvasDraws, drawsLit, 'micro-jitter inside same quantized bucket must not redraw');
 
-    // While periodic picker is open (data-ag-pp-open="1"), setRimLight must preserve 0fps sleep & skip repaint
+    // While periodic picker is open in balanced/quality mode, mascot rim bounce stays responsive (no freeze);
+    // in performance/eco mode (or win-blur), setRimLight must enforce 0fps sleep & skip repaint
+    doc.documentElement.setAttribute('data-ag-cs-perf-mode', 'balanced');
     doc.documentElement.setAttribute('data-ag-pp-open', '1');
     rig.setRimLight({ active: true, localX: catCx, strength: 0.5, toneKey: 'iris', dark: true });
-    assert.equal(rig.getLayoutSnapshot().perf.canvasDraws, drawsLit, 'setRimLight must skip repaint while periodic picker is open');
-    assert.equal(rig.getLayoutSnapshot().perf.timerIntervalMs, 0, 'periodic picker open must preserve 0fps sleep');
+    const drawsBalancedPp = rig.getLayoutSnapshot().perf.canvasDraws;
+    assert.ok(drawsBalancedPp > drawsLit, 'balanced mode must keep mascot rim bounce responsive while periodic picker is open');
+    assert.equal(rig.getLayoutSnapshot().perf.timerIntervalMs, 0, 'reducedMotion test fixture stays 0fps');
+
+    doc.documentElement.setAttribute('data-ag-cs-perf-mode', 'performance');
+    rig.setRimLight({ active: true, localX: catCx, strength: 0.75, toneKey: 'amber', dark: true });
+    assert.equal(rig.getLayoutSnapshot().perf.canvasDraws, drawsBalancedPp, 'performance mode + periodic picker open must skip repaint');
+    assert.equal(rig.getLayoutSnapshot().perf.timerIntervalMs, 0, 'performance mode + periodic picker open must preserve 0fps sleep');
+    doc.documentElement.removeAttribute('data-ag-cs-perf-mode');
     doc.documentElement.removeAttribute('data-ag-pp-open');
 
     // Clearing rim light resets tintState cleanly and stays 0fps

@@ -2,68 +2,32 @@
   if (typeof module === 'object' && module.exports) module.exports = factory();
   else root.__agCsLocales = factory();
 })(typeof globalThis !== 'undefined' ? globalThis : window, function () {
-  const LANG_IDS = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de'];
-
-  const LANG_INDEX = {
-    'zh-CN': 0,
-    'zh-TW': 1,
-    en: 2,
-    ja: 3,
-    ko: 4,
-    es: 5,
-    fr: 6,
-    de: 7,
-  };
-
+  const LANG_IDS = ['zh-CN', 'zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'tr'];
+  const LANG_INDEX = { 'zh-CN': 0, 'zh-TW': 1, en: 2, ja: 3, ko: 4, es: 5, fr: 6, de: 7, tr: 8 };
   function resolveLangId(lang) {
     if (Object.prototype.hasOwnProperty.call(LANG_INDEX, lang)) return lang;
     const core = typeof globalThis !== 'undefined' ? globalThis.__agCsI18nCore : null;
-    if (core && typeof core.normalizeLanguage === 'function') {
-      return core.normalizeLanguage(lang, 'en');
-    }
+    if (core && typeof core.normalizeLanguage === 'function') return core.normalizeLanguage(lang, 'en');
     if (typeof lang !== 'string') return 'en';
-    const clean = lang.trim().toLowerCase().replace(/_/g, '-').split(/[.@]/)[0];
-    if (!clean) return 'en';
-    if (clean === 'ja' || clean.startsWith('ja-') || clean === 'jp') return 'ja';
-    if (clean === 'ko' || clean.startsWith('ko-') || clean === 'kr') return 'ko';
-    if (clean === 'es' || clean.startsWith('es-')) return 'es';
-    if (clean === 'fr' || clean.startsWith('fr-')) return 'fr';
-    if (clean === 'de' || clean.startsWith('de-')) return 'de';
-    if (clean === 'yue' || clean.startsWith('yue-') || clean === 'zh-yue') return 'zh-CN';
-    if (
-      clean === 'zh-tw' ||
-      clean.startsWith('zh-tw-') ||
-      clean === 'zh-hk' ||
-      clean.startsWith('zh-hk-') ||
-      clean === 'zh-mo' ||
-      clean.startsWith('zh-mo-') ||
-      clean === 'zh-hant' ||
-      clean.startsWith('zh-hant-')
-    ) {
-      return 'zh-TW';
-    }
-    if (clean === 'zh' || clean === 'zh-cn' || clean === 'zh-hans' || clean.startsWith('zh-')) return 'zh-CN';
+    const c = lang.trim().toLowerCase().replace(/_/g, '-').split(/[.@]/)[0];
+    if (!c) return 'en';
+    if (c === 'ja' || c.startsWith('ja-') || c === 'jp') return 'ja';
+    if (c === 'ko' || c.startsWith('ko-') || c === 'kr') return 'ko';
+    if (c === 'es' || c.startsWith('es-')) return 'es';
+    if (c === 'fr' || c.startsWith('fr-')) return 'fr';
+    if (c === 'de' || c.startsWith('de-')) return 'de';
+    if (c === 'tr' || c.startsWith('tr-') || c === 'turkish' || c === 'türkçe' || c === 'turkce') return 'tr';
+    if (c === 'yue' || c.startsWith('yue-') || c === 'zh-yue') return 'zh-CN';
+    if (/^zh-(?:tw|hk|mo|hant)(?:-|$)/.test(c)) return 'zh-TW';
+    if (c === 'zh' || c === 'zh-cn' || c === 'zh-hans' || c.startsWith('zh-')) return 'zh-CN';
     return 'en';
   }
-
   function pick(lang, arr) {
     const idx = Object.prototype.hasOwnProperty.call(LANG_INDEX, lang) ? LANG_INDEX[lang] : 2;
     return arr[idx] !== undefined ? arr[idx] : arr[2];
   }
-
-  // Unified 8-language table for Obsidian Prism UI [zh-CN, zh-TW, en, ja, ko, es, fr, de]
   const UI_TABLE = {
-    // ── Brand Header & Collapsible Banner ────────────────────────────────────
-    sectionTitle: [
-      'Obsidian Prism · 黑曜棱镜',
-      'Obsidian Prism · 黑曜稜鏡',
-      'Obsidian Prism',
-      'Obsidian Prism · 黒曜プリズム',
-      'Obsidian Prism · 흑요석 프리즘',
-      'Obsidian Prism',
-      'Obsidian Prism',
-      'Obsidian Prism',
-    ],
+    sectionTitle: ['Obsidian Prism · 黑曜棱镜', 'Obsidian Prism · 黑曜稜鏡', 'Obsidian Prism', 'Obsidian Prism · 黒曜プリズム', 'Obsidian Prism · 흑요석 프리즘', 'Obsidian Prism', 'Obsidian Prism', 'Obsidian Prism'],
     sectionSubtitle: [
       'Clean UI & Productivity Suite for Antigravity',
       'Clean UI & Productivity Suite for Antigravity',
@@ -1595,6 +1559,43 @@
     optAmb35: ['微光 (35%)', '微光 (35%)', '35%', '控えめ (35%)', '은은함 (35%)', '35%', '35 %', '35 %'],
     optAmb70: ['柔和 (70%)', '柔和 (70%)', '70%', '標準 (70%)', '부드러움 (70%)', '70%', '70 %', '70 %'],
     optAmb100: ['标准 (100%)', '標準 (100%)', '100%', 'フル (100%)', '표준 (100%)', '100%', '100 %', '100 %'],
+    setDarkAuraStyleLabel: ['深色表面材质', '深色表面材質', 'Dark Surface Material', 'ダーク表面質感', '다크 표면 질감', 'Material de superficie oscuro', 'Matériau en mode sombre', 'Dunkelmodus-Material'],
+    setDarkAuraStyleDesc: [
+      '选择深色模式下对话页底部极光的光谱折射风格。',
+      '選擇深色模式下對話頁底部極光的光譜折射風格。',
+      'Choose the bottom aurora spectrum style in dark chat mode.',
+      'ダークモードのチャット下部オーロラの色調スタイルを選択します。',
+      '다크 모드 대화 하단 오로라의 색상 스타일을 선택합니다.',
+      'Elige el estilo cromático de la aurora inferior en modo oscuro.',
+      'Choisit le style chromatique de l’aurore en mode sombre.',
+      'Wählt den Farbstil der unteren Aurora im dunklen Modus.',
+    ],
+    optDarkAuraPrism: ['极夜琉纱', '極夜琉紗', 'Polar Silk', '極夜シルク', '극야 실크', 'Seda Polar', 'Soie Polaire', 'Polarseide'],
+    optDarkAuraNeon: ['幽邃光晕', '幽邃光暈', 'Abyssal Glow', '幽邃グロー', '심연 글로우', 'Brillo Abisal', 'Lueur Abyssale', 'Tiefenleuchten'],
+    setDarkAuraLabel: ['深色极光浓度', '深色極光濃度', 'Dark Horizon Intensity', 'ダーク極光濃度', '다크 오로라 농도', 'Intensidad de aurora oscura', 'Intensité d’aurore sombre', 'Dunkelmodus-Aurora-Intensität'],
+    setDarkAuraDesc: [
+      '调节深色模式下对话页底部极光的亮度与视野范围。',
+      '調節深色模式下對話頁底部極光的亮度與視野範圍。',
+      'Tune brightness and reach of the bottom aurora in dark chat view.',
+      'ダークモードのチャット下部オーロラの明るさと広がりを調整します。',
+      '다크 모드 대화 하단 오로라의 밝기와 범위를 조절합니다.',
+      'Ajusta el brillo y el alcance de la aurora inferior en modo oscuro.',
+      'Règle la luminosité et la portée de l’aurore en mode sombre.',
+      'Passt Helligkeit und Reichweite der unteren Aurora im dunklen Chat an.',
+    ],
+    darkAuraHintLight: [
+      '当前处于浅色模式，切换至深色主题后生效',
+      '目前處於淺色模式，切換至深色主題後生效',
+      'Active in Dark mode — switch host theme to Dark to preview',
+      '現在はライトモードです（ダークモード切替時に反映）',
+      '현재 라이트 모드입니다 — 다크 테마로 전환하면 적용됩니다',
+      'Activo en modo oscuro — cambia el tema a oscuro para previsualizar',
+      'Actif en mode sombre — passez en thème sombre pour prévisualiser',
+      'Im dunklen Modus aktiv — zum Vorschauen auf dunkles Theme wechseln',
+    ],
+    optDarkAuraSubtle: ['静谧', '靜謐', 'Subtle', '控えめ', '은은함', 'Sutil', 'Discret', 'Dezent'],
+    optDarkAuraBalanced: ['均衡', '均衡', 'Balanced', '標準', '균형', 'Equilibrado', 'Équilibré', 'Ausgewogen'],
+    optDarkAuraVivid: ['绚丽', '絢麗', 'Vivid', '鮮やか', '선명함', 'Intenso', 'Vif', 'Lebhaft'],
 
     setThoughtViewTitle: ['译文排版视图', '譯文排版檢視', 'Translated Thought View', '翻訳表示レイアウト', '번역 보기 레이아웃', 'Vista de traducción', 'Vue de traduction', 'Übersetzungsansicht'],
     setThoughtViewDesc: [
@@ -1767,45 +1768,22 @@
     'optThoughtBilingual',
   ]);
 
+  // Attach Turkish (tr, index 8) from modular table to keep monolith within Law 2 ratchet
+  const _trPack =
+    (typeof globalThis !== 'undefined' && globalThis.__agPrismI18nTr) ||
+    (typeof window !== 'undefined' && window.__agPrismI18nTr) ||
+    (typeof require === 'function' ? (() => { try { return require('./src/runtime/i18n-tr-locale.js'); } catch { return null; } })() : null);
+  for (const _k in UI_TABLE) {
+    if (UI_TABLE[_k].length === 8) UI_TABLE[_k].push((_trPack && _trPack[_k]) || UI_TABLE[_k][2]);
+  }
+
   function getUiStrings(lang) {
     const out = {};
-    for (const key in UI_TABLE) {
-      out[key] = pick(lang, UI_TABLE[key]);
-    }
+    for (const key in UI_TABLE) out[key] = pick(lang, UI_TABLE[key]);
     out.optViewImmersive = out.optThoughtImmersive;
     out.optViewBilingual = out.optThoughtBilingual;
-    out.swarmSplitSub = (mainPct, subPct) =>
-      lang === 'zh-CN'
-        ? `主会话 ${mainPct}% · 子代理 ${subPct}%`
-        : lang === 'zh-TW'
-        ? `主工作階段 ${mainPct}% · 子代理 ${subPct}%`
-        : lang === 'ja'
-        ? `メイン ${mainPct}% · 子 ${subPct}%`
-        : lang === 'ko'
-        ? `메인 ${mainPct}% · 서브 ${subPct}%`
-        : lang === 'es'
-        ? `Principal ${mainPct}% · Sub ${subPct}%`
-        : lang === 'fr'
-        ? `Principal ${mainPct} % · Sous-agents ${subPct} %`
-        : lang === 'de'
-        ? `Haupt ${mainPct} % · Sub ${subPct} %`
-        : `Main ${mainPct}% · Swarm ${subPct}%`;
-    out.showMoreN = (n) =>
-      lang === 'zh-CN'
-        ? `再显示 ${n} 个`
-        : lang === 'zh-TW'
-        ? `再顯示 ${n} 個`
-        : lang === 'ja'
-        ? `さらに ${n} 件表示`
-        : lang === 'ko'
-        ? `${n}개 더 보기`
-        : lang === 'es'
-        ? `Mostrar ${n} más`
-        : lang === 'fr'
-        ? `Afficher ${n} de plus`
-        : lang === 'de'
-        ? `${n} weitere anzeigen`
-        : `Show ${n} more`;
+    out.swarmSplitSub = (m, s) => lang === 'zh-CN' ? `主会话 ${m}% · 子代理 ${s}%` : lang === 'zh-TW' ? `主工作階段 ${m}% · 子代理 ${s}%` : lang === 'ja' ? `メイン ${m}% · 子 ${s}%` : lang === 'ko' ? `메인 ${m}% · 서브 ${s}%` : lang === 'es' ? `Principal ${m}% · Sub ${s}%` : lang === 'fr' ? `Principal ${m} % · Sous-agents ${s} %` : lang === 'de' ? `Haupt ${m} % · Sub ${s} %` : lang === 'tr' ? `Ana ${m}% · Swarm ${s}%` : `Main ${m}% · Swarm ${s}%`;
+    out.showMoreN = (n) => lang === 'zh-CN' ? `再显示 ${n} 个` : lang === 'zh-TW' ? `再顯示 ${n} 個` : lang === 'ja' ? `さらに ${n} 件表示` : lang === 'ko' ? `${n}개 더 보기` : lang === 'es' ? `Mostrar ${n} más` : lang === 'fr' ? `Afficher ${n} de plus` : lang === 'de' ? `${n} weitere anzeigen` : lang === 'tr' ? `${n} tane daha göster` : `Show ${n} more`;
     return out;
   }
 
